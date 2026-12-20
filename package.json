@@ -58,7 +58,7 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.25.0",
     "tsx": "^4.19.0",
     "typescript": "^5.8.0"
