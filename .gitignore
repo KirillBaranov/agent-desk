@@ -1,0 +1,7 @@
+node_modules/
+dist/
+benchmarks/results/
+*.log
+*.bak.*
+.DS_Store
+.env

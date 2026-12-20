@@ -1,0 +1,65 @@
+{
+  "name": "agent-desk",
+  "version": "0.2.0",
+  "description": "Unified Computer Use + Browser MCP Hub with live Observer preview (MCP App + HTTP/SSE)",
+  "author": "Kirill Baranov <kirillBaranovJob@yandex.ru>",
+  "homepage": "https://github.com/KirillBaranov/agent-desk#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KirillBaranov/agent-desk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/KirillBaranov/agent-desk/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "mcp",
+    "computer-use",
+    "playwright",
+    "cua-driver",
+    "browser-automation",
+    "macos",
+    "agent"
+  ],
+  "files": [
+    "dist",
+    "skills",
+    "docs",
+    "examples",
+    "scripts",
+    "README.md"
+  ],
+  "bin": {
+    "agent-desk": "./dist/cli/index.js",
+    "agent-desk-mcp": "./dist/mcp/index.js",
+    "agent-desk-daemon": "./dist/daemon/index.js"
+  },
+  "scripts": {
+    "build:ts": "tsc",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build": "npm run build:ts && npm run build:ui",
+    "test": "tsx --test tests/*.test.ts",
+    "bench": "tsx benchmarks/run.ts",
+    "doctor": "node dist/cli/index.js doctor",
+    "setup": "node dist/cli/index.js setup",
+    "install:harnesses": "node scripts/install-harnesses.mjs",
+    "start:daemon": "node dist/daemon/index.js",
+    "start:mcp": "node dist/mcp/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.24.0",
+    "playwright": "^1.56.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

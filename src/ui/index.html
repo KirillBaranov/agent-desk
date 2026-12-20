@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agent Desk</title>
+    <style>/*__AGENT_DESK_CSS__*/</style>
+  </head>
+  <body>
+    <div id="app" class="app">
+      <!-- Single calm 42px header -->
+      <header class="header">
+        <div class="header-left">
+          <span id="status-dot" class="dot"></span>
+          <div class="title-stack">
+            <div class="session-title-line">
+              <span id="header-title" class="header-title">Agent Desk</span>
+              <select id="session-select" class="session-select hidden" aria-label="Switch session"></select>
+              <span id="header-badge" class="header-badge hidden"></span>
+            </div>
+            <div id="header-subtitle" class="header-subtitle">No active sessions</div>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button id="btn-reload" class="icon-btn hidden" title="Reload page" aria-label="Reload">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9L13.5 5.5"/><path d="M13.5 2.5v3h-3"/></svg>
+          </button>
+          <button id="btn-live" class="btn-live hidden">Live ↗</button>
+          <div class="menu-wrap">
+            <button id="btn-menu" class="icon-btn" title="More actions" aria-label="More actions">
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><circle cx="3.2" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.8" cy="8" r="1.25"/></svg>
+            </button>
+            <div id="popover-menu" class="menu hidden" role="menu">
+              <div id="menu-viewport-section" class="menu-section hidden">
+                <div class="menu-label">Viewport</div>
+                <div class="segmented segmented-4">
+                  <button id="btn-vp-fit" class="seg-btn">Fit</button>
+                  <button id="btn-vp-mobile" class="seg-btn">Mob</button>
+                  <button id="btn-vp-tablet" class="seg-btn">Tab</button>
+                  <button id="btn-vp-desktop" class="seg-btn">Desk</button>
+                </div>
+              </div>
+              <button id="menu-pin" class="menu-item hidden">
+                <span>Pin element to chat</span>
+                <span id="menu-pin-state" class="menu-hint">Off</span>
+              </button>
+              <button id="menu-pause" class="menu-item hidden">
+                <span id="menu-pause-label">Pause agent</span>
+              </button>
+              <button id="menu-save-dev" class="menu-item hidden">
+                <span>Save dev profile</span>
+              </button>
+              <div class="menu-sep"></div>
+              <button id="menu-activity" class="menu-item">
+                <span>Activity</span>
+                <span id="menu-activity-count" class="menu-hint">0</span>
+              </button>
+              <button id="menu-vault" class="menu-item">
+                <span>Vault &amp; Policies</span>
+                <span id="menu-vault-count" class="menu-hint">0</span>
+              </button>
+              <button id="menu-refresh" class="menu-item">
+                <span>Refresh</span>
+              </button>
+              <div id="menu-kill-sep" class="menu-sep hidden"></div>
+              <button id="menu-kill" class="menu-item menu-danger hidden">
+                <span>Close session</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Action Needed / Approval strips (only visible when active) -->
+      <div id="handoffs-container" class="banners hidden"></div>
+      <div id="approvals-container" class="banners hidden"></div>
+
+      <!-- Optional Pinned Element strip -->
+      <div id="pinned-bar" class="pinned-bar hidden">
+        <div class="pinned-info">
+          <span id="pinned-selector" class="pinned-title"></span>
+          <span id="pinned-meta" class="pinned-meta"></span>
+        </div>
+        <div class="pinned-actions">
+          <button id="btn-pin-attach" class="btn-solid hidden">Attach</button>
+          <button id="btn-pin-copy" class="btn-subtle">Copy</button>
+          <button id="btn-pin-clear" class="icon-btn" aria-label="Clear">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Full-height live stage -->
+      <main class="stage-wrap">
+        <div id="empty-state" class="empty">
+          <div class="empty-title">No active session</div>
+          <div class="empty-sub">Browser and macOS previews appear here when an agent starts one.</div>
+        </div>
+
+        <div id="viewport" class="viewport hidden" tabindex="0">
+          <img id="snapshot-img" class="snapshot-img hidden" alt="Live session preview" />
+          <div id="ripple" class="ripple hidden"></div>
+          <div id="stage-pill" class="stage-pill hidden">Live · typing</div>
+          <div id="toast" class="toast hidden"></div>
+          <div id="no-snapshot" class="no-snapshot">Waiting for frame…</div>
+          <div id="live-window-banner" class="live-banner hidden">
+            <strong>Live Chromium window open</strong>
+            <span>Sign in there and close it (or click Sync &amp; close).</span>
+          </div>
+        </div>
+      </main>
+
+      <!-- Slide-over sheet for Activity / Vault & Policies -->
+      <div id="sheet-backdrop" class="sheet-backdrop hidden">
+        <aside id="sheet" class="sheet" role="dialog" aria-modal="true">
+          <div class="sheet-header">
+            <strong id="sheet-title" class="sheet-title">Activity</strong>
+            <button id="btn-sheet-close" class="icon-btn" aria-label="Close">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+            </button>
+          </div>
+          <div id="sheet-activity" class="sheet-body hidden">
+            <ul id="action-log" class="action-log"></ul>
+          </div>
+          <div id="sheet-vault" class="sheet-body hidden">
+            <div class="sheet-note">Dev logins are stored only in macOS Keychain and never sent to the LLM.</div>
+            <form id="cred-form" class="cred-form">
+              <input id="cred-origin" type="text" placeholder="Origin (http://localhost:3000)" required />
+              <input id="cred-label" type="text" placeholder="Label (Local Admin)" />
+              <input id="cred-username" type="text" placeholder="Username / Email" required />
+              <input id="cred-password" type="password" placeholder="Password" required />
+              <label class="checkbox-row">
+                <input id="cred-auto" type="checkbox" checked />
+                <span>Auto-approve on this origin</span>
+              </label>
+              <button type="submit" class="btn-solid">Save to Keychain</button>
+            </form>
+            <div id="cred-feedback" class="cred-feedback"></div>
+            <div class="sheet-section-title">Saved logins</div>
+            <div id="cred-list" class="cred-list"></div>
+            <div class="sheet-section-title">Trusted desktop apps</div>
+            <div id="policy-trusted-apps" class="pill-list"></div>
+            <div class="sheet-section-title">Allowed dev origins</div>
+            <div id="policy-dev-origins" class="pill-list"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+    <script type="module">/*__AGENT_DESK_JS__*/</script>
+  </body>
+</html>
