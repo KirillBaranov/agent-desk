@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private)
+    url: https://github.com/KirillBaranov/agent-desk/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories.
+  - name: Harness Integration Guide
+    url: https://github.com/KirillBaranov/agent-desk/blob/main/docs/HARNESS_INTEGRATION.md
+    about: Documentation for popular harnesses and custom iframe/SSE/postMessage embedding.

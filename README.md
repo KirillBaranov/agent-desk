@@ -6,6 +6,7 @@
 
 One shared local daemon for Antigravity, Claude Code, Cursor, Codex, Gemini CLI, Windsurf, Claude Desktop, and custom harnesses — no focus wars, no repeated dev logins, no secret leakage.
 
+[![CI](https://github.com/KirillBaranov/agent-desk/actions/workflows/ci.yml/badge.svg)](https://github.com/KirillBaranov/agent-desk/actions/workflows/ci.yml)
 [![Node >=20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![MCP + MCP Apps](https://img.shields.io/badge/MCP-stdio%20%2B%20ext--apps-5B94FF)](https://modelcontextprotocol.io)
 [![Playwright](https://img.shields.io/badge/Playwright-Retina%202x-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev)
@@ -275,8 +276,10 @@ Full criteria and SLOs: [benchmarks/CASES.md](benchmarks/CASES.md).
 
 ---
 
-## Author & License
+## Contributing, Security & License
 
-Created by **Kirill Baranov** ([@KirillBaranov](https://github.com/KirillBaranov)).
+- **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- **Security:** report vulnerabilities privately per [SECURITY.md](SECURITY.md).
+- **Changelog:** see [CHANGELOG.md](CHANGELOG.md).
 
-Released under the [MIT License](LICENSE).
+Created by **Kirill Baranov** ([@KirillBaranov](https://github.com/KirillBaranov)) · Released under the [MIT License](LICENSE).

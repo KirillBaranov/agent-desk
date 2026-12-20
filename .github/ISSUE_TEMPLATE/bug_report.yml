@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a reproducible bug in Agent Desk
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **For security vulnerabilities, please use [Security Advisories](https://github.com/KirillBaranov/agent-desk/security/advisories/new) instead of a public issue.**
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run ...
+        2. Call tool ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Windows
+    validations:
+      required: true
+
+  - type: input
+    id: harness
+    attributes:
+      label: Harness / Client
+      placeholder: e.g. Antigravity, Claude Code, Cursor, Codex, Gemini CLI, custom web harness
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `agent-desk doctor --json`
+      description: Remove any sensitive paths or custom origins before pasting.
+      render: json

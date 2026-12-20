@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build & Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: '20'
+          - os: ubuntu-latest
+            node: '22'
+          - os: macos-latest
+            node: '22'
+    env:
+      CI: 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Build TypeScript & UI bundles
+        run: npm run build
+
+      - name: Check installer syntax
+        run: bash -n install.sh
+
+      - name: Install Playwright Chromium (Linux)
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium (macOS)
+        if: runner.os == 'macOS'
+        run: npx playwright install chromium
+
+      - name: Run unit & integration tests
+        run: npm test
+
+      - name: CLI smoke check (help, doctor, setup dry-run)
+        run: |
+          node dist/cli/index.js --help >/dev/null
+          node dist/cli/index.js doctor --json | node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!report.dist?.ok) throw new Error("dist.ok is false");
+            if (!report.browser?.ok) throw new Error("browser.ok is false");
+            console.log("doctor ok:", report.version, report.platform, report.buildStamp);
+          '
+          node dist/cli/index.js setup >/dev/null
+
+  installer-smoke:
+    name: Installer Smoke Test (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Verify install.sh --help & isolated local install
+        run: |
+          set -euo pipefail
+          bash -n install.sh
+          ./install.sh --help >/dev/null
+
+          git branch -f ci-smoke HEAD
+          TMP_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ROOT"' EXIT
+
+          AGENT_DESK_HOME="$TMP_ROOT/home" \
+          AGENT_DESK_BIN_DIR="$TMP_ROOT/bin" \
+          AGENT_DESK_REPO="file://$PWD" \
+          AGENT_DESK_BRANCH="ci-smoke" \
+            bash ./install.sh --no-browser --no-desktop --no-harnesses --yes
+
+          "$TMP_ROOT/bin/agent-desk" --help >/dev/null
+          "$TMP_ROOT/bin/agent-desk" doctor --json | node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!report.dist?.ok) throw new Error("installed dist.ok is false");
+            console.log("installer smoke ok:", report.version, report.buildStamp);
+          '
