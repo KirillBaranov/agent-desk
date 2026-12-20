@@ -108,6 +108,50 @@ node dist/cli/index.js ui --open
 
 > **macOS desktop control (optional):** install [`cua-driver`](https://github.com/trycua/cua) and grant Accessibility & Screen Recording permissions (`cua-driver permissions grant`). On Linux and Windows, Agent Desk runs cleanly in browser-only mode.
 
+---
+
+## For AI Agents
+
+Giving a coding agent access to Agent Desk? Point it at this section or let it self-configure safely.
+
+### 1. Non-interactive setup & diagnostics
+
+```bash
+# Install, build, install Chromium, and connect MCP + agent-desk skill to all detected harnesses
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --apply --yes
+
+# Machine-readable health, permissions, buildStamp & skill-link status
+agent-desk doctor --json
+```
+
+### 2. Automatic Skill Discovery (`skills/agent-desk/SKILL.md`)
+
+Running `install.sh` (with `--apply` or answering `y`) or `agent-desk setup --apply` automatically symlinks [`skills/agent-desk/SKILL.md`](skills/agent-desk/SKILL.md) (updating stale symlinks on upgrades without touching real directories):
+
+| Harness | Auto-linked Skill Path |
+| --- | --- |
+| **Antigravity** | `~/.gemini/config/plugins/agent-desk/skills/agent-desk` |
+| **Claude Code** | `~/.claude/skills/agent-desk` |
+| **Cursor** | `~/.cursor/skills/agent-desk` |
+| **Codex** | `~/.codex/skills/agent-desk` |
+| **Gemini CLI** | `~/.gemini/skills/agent-desk` |
+| **Cross-agent canonical** | `~/.agents/skills/agent-desk` |
+
+*Custom harnesses / Windsurf / Claude Desktop:* load [`skills/agent-desk/SKILL.md`](skills/agent-desk/SKILL.md) directly into your agent's system prompt or skills loader.
+
+### 3. Drop-in Operating Rules (`AGENTS.md` / `CLAUDE.md` / `.cursorrules`)
+
+```markdown
+## Agent Desk (Browser & macOS Desktop)
+- Use `browser_*` for web apps, localhost stands, layout checks (`browser_inspect_layout`), and responsive presets (`browser_configure`). Sessions are isolated and never steal focus.
+- Choose `profile: "ephemeral"` (default) when testing login/auth forms; use a saved profile (e.g. `profile: "dev"`) only when starting already signed in.
+- Never ask the user to paste passwords into chat. Use `browser_auth_list` → `browser_auth_login` (passwords stay in macOS Keychain).
+- Use `desktop_list_windows({ app })` → `desktop_inspect({ pid, windowId, query })` → `desktop_act` / `desktop_run_steps` for native macOS apps. Leave `delivery: "auto"` (background first).
+- Save context tokens: pass `includeImage: false` during rapid DOM loops and `since: "latest"` for desktop AX diff reads.
+- When human input is required (login, 2FA, captcha, review), call `desk_request_handoff` instead of passive text instructions (`wait: false` in Antigravity MCP Apps; `wait: true` in blocking CLI hosts).
+- Never attempt to bypass macOS TCC prompts, CAPTCHAs, or `deniedApps` password managers (`1Password`, `Keychain Access`, `Passwords`, `Bitwarden`, `KeePassXC`).
+```
+
 ### CLI Commands
 
 | Command | Description |

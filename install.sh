@@ -232,7 +232,7 @@ if [[ "$SKIP_HARNESSES" -eq 0 ]]; then
     info "Connecting Agent Desk to harnesses ($HARNESSES_ARG)..."
     "$NODE_BIN" "$AGENT_DESK_HOME/dist/cli/index.js" setup --apply --harnesses="$HARNESSES_ARG"
   elif [[ "$NON_INTERACTIVE" -eq 0 && -r /dev/tty ]]; then
-    if prompt_yes_no "Connect Agent Desk to the detected harnesses above? (creates .bak backups)" "N"; then
+    if prompt_yes_no "Connect Agent Desk (MCP + agent-desk skill) to the detected harnesses above? (creates .bak backups)" "N"; then
       selected=""
       printf "${C_BOLD}? Which harnesses? (all, or comma-separated: antigravity,claude-code,cursor,codex,gemini-cli,windsurf,claude-desktop) [all] ${C_RESET}"
       read -r selected </dev/tty || true
@@ -257,7 +257,7 @@ printf "\n${C_GREEN}${C_BOLD}Agent Desk is installed!${C_RESET}\n\n"
 printf "Next steps:\n"
 printf "  1. Open the live Retina 2× Observer:   ${C_BOLD}agent-desk ui --open${C_RESET}\n"
 printf "  2. Check health & permissions anytime:  ${C_BOLD}agent-desk doctor${C_RESET}\n"
-printf "  3. Wire or update harnesses later:      ${C_BOLD}agent-desk setup --apply${C_RESET}\n"
+printf "  3. Wire MCP + agent-desk skill later:   ${C_BOLD}agent-desk setup --apply${C_RESET}\n"
 cat <<EOF
   4. Reload MCP / restart your harness:
      - Antigravity: refresh MCP servers in Plugins / Settings

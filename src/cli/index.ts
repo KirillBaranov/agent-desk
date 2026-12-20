@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readFile, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -166,6 +166,28 @@ async function backupFile(filePath: string): Promise<string | null> {
   return backupPath;
 }
 
+async function linkSkill(
+  skillSrc: string,
+  skillDest: string,
+): Promise<'linked' | 'updated' | 'skipped'> {
+  try {
+    const st = await lstat(skillDest);
+    if (st.isSymbolicLink()) {
+      await unlink(skillDest);
+      await symlink(skillSrc, skillDest);
+      return 'updated';
+    }
+    return 'skipped';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return 'skipped';
+    }
+    await mkdir(dirname(skillDest), { recursive: true });
+    await symlink(skillSrc, skillDest);
+    return 'linked';
+  }
+}
+
 async function runDoctor(args: string[]): Promise<void> {
   const jsonMode = args.includes('--json');
   const config = loadConfig();
@@ -208,11 +230,16 @@ async function runDoctor(args: string[]): Promise<void> {
     if (st) dataDirPerms = formatMode(st.mode);
   }
 
+  const canonicalSkillDir = join(homedir(), '.agents', 'skills', 'agent-desk');
+  const canonicalSkillInstalled = existsSync(join(canonicalSkillDir, 'SKILL.md'));
+
   const harnesses = getHarnessTargets().map((t) => ({
     id: t.id,
     name: t.name,
     detected: t.detected,
     mcpPath: t.mcpPath,
+    skillDir: t.skillDir ?? null,
+    skillInstalled: t.skillDir ? existsSync(join(t.skillDir, 'SKILL.md')) : null,
   }));
 
   const report = {
@@ -241,6 +268,8 @@ async function runDoctor(args: string[]): Promise<void> {
       stale: Boolean(health?.buildStamp && health.buildStamp !== localBuildStamp),
       sessionsCount: health?.sessionsCount ?? 0,
     },
+    canonicalSkillDir,
+    canonicalSkillInstalled,
     harnesses,
   };
 
@@ -270,8 +299,15 @@ async function runDoctor(args: string[]): Promise<void> {
   console.log('\nDetected harnesses:');
   for (const h of harnesses) {
     if (!h.detected) continue;
-    console.log(`  - ${h.name}: ${h.mcpPath}`);
+    const skillTag =
+      h.skillInstalled === null
+        ? ''
+        : ` [skill=${h.skillInstalled ? 'OK' : 'missing'}]`;
+    console.log(`  - ${h.name}: ${h.mcpPath}${skillTag}`);
   }
+  console.log(
+    `  - Canonical skill (~/.agents/skills/agent-desk): ${canonicalSkillInstalled ? 'OK' : 'not linked'}`,
+  );
 }
 
 async function runSetup(args: string[]): Promise<void> {
@@ -380,16 +416,17 @@ async function runSetup(args: string[]): Promise<void> {
         await writeFile(shimPath, shim, { encoding: 'utf8', mode: 0o755 });
         await chmod(shimPath, 0o755).catch(() => {});
         if (t.skillDir && existsSync(skillSrc)) {
-          await mkdir(dirname(t.skillDir), { recursive: true });
-          if (!existsSync(t.skillDir)) {
-            await symlink(skillSrc, t.skillDir).catch(() => {});
-          }
+          const status = await linkSkill(skillSrc, t.skillDir);
+          console.log(`  Skill: ${status} (${t.skillDir})`);
         }
         console.log(`  Scaffolded Antigravity plugin: ${pluginDir}`);
         console.log('  Reload plugins/MCP in Antigravity to activate.');
       } else {
         console.log(`  Dry-run plugin dir: ${pluginDir}`);
         console.log('  Files: plugin.json, mcp_config.json, bin/agent-desk-mcp, skills/agent-desk');
+        if (t.skillDir) {
+          console.log(`  Dry-run skill link: ${t.skillDir} -> ${skillSrc}`);
+        }
       }
       continue;
     }
@@ -411,14 +448,15 @@ async function runSetup(args: string[]): Promise<void> {
         json.mcpServers = servers;
         await writeFile(t.mcpPath, JSON.stringify(json, null, 2) + '\n', 'utf8');
         if (t.skillDir && existsSync(skillSrc)) {
-          await mkdir(dirname(t.skillDir), { recursive: true });
-          if (!existsSync(t.skillDir)) {
-            await symlink(skillSrc, t.skillDir).catch(() => {});
-          }
+          const status = await linkSkill(skillSrc, t.skillDir);
+          console.log(`  Skill: ${status} (${t.skillDir})`);
         }
         console.log('  Applied.');
       } else {
         console.log(`  Dry-run snippet: "agent-desk": ${JSON.stringify(entry)}`);
+        if (t.skillDir) {
+          console.log(`  Dry-run skill link: ${t.skillDir} -> ${skillSrc}`);
+        }
       }
     } else if (t.format === 'codex-toml') {
       const snippet = `\n[mcp_servers.agent-desk]\ncommand = ${JSON.stringify(entry.command)}\nargs = ${JSON.stringify(entry.args)}\n`;
@@ -431,15 +469,27 @@ async function runSetup(args: string[]): Promise<void> {
           await writeFile(t.mcpPath, current + snippet, 'utf8');
         }
         if (t.skillDir && existsSync(skillSrc)) {
-          await mkdir(dirname(t.skillDir), { recursive: true });
-          if (!existsSync(t.skillDir)) {
-            await symlink(skillSrc, t.skillDir).catch(() => {});
-          }
+          const status = await linkSkill(skillSrc, t.skillDir);
+          console.log(`  Skill: ${status} (${t.skillDir})`);
         }
         console.log('  Applied.');
       } else {
         console.log(`  Dry-run TOML:${snippet.trimEnd().replace(/\n/g, '\n    ')}`);
+        if (t.skillDir) {
+          console.log(`  Dry-run skill link: ${t.skillDir} -> ${skillSrc}`);
+        }
       }
+    }
+  }
+
+  const canonicalSkillDir = join(homedir(), '.agents', 'skills', 'agent-desk');
+  if (existsSync(skillSrc) && (targets.length > 0 || existsSync(join(homedir(), '.agents')))) {
+    console.log(`- Canonical skill (cross-agent): ${canonicalSkillDir}`);
+    if (apply) {
+      const status = await linkSkill(skillSrc, canonicalSkillDir);
+      console.log(`  Skill: ${status} (${canonicalSkillDir})`);
+    } else {
+      console.log(`  Dry-run skill link: ${canonicalSkillDir} -> ${skillSrc}`);
     }
   }
 
