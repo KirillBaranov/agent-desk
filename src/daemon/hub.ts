@@ -85,6 +85,7 @@ export class AgentDeskHub {
     this.browser = new BrowserPool({
       profilesDir: config.profilesDir,
       downloadsDir: config.downloadsDir,
+      tracesDir: config.tracesDir,
       sessions: this.sessions,
       policies: this.policies,
       vault: this.vault,
@@ -287,8 +288,9 @@ export class AgentDeskHub {
     probeDesktop = false,
     includeAllThumbnails = false,
     includeAuthToken = false,
+    namespace?: string,
   ): Promise<ObserverStatePayload> {
-    const sessions = this.sessions.list(false);
+    const sessions = this.sessions.list(false, namespace);
     const chosenId =
       selectedSessionId && sessions.some((s) => s.id === selectedSessionId)
         ? selectedSessionId
@@ -444,6 +446,48 @@ export class AgentDeskHub {
     };
   }
 
+  async handleInteractiveInput(
+    sessionId: string,
+    event: InteractiveInputEvent,
+    fast = false,
+  ): Promise<{ ok: true; url: string; snapshot: SnapshotFrame | null }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`Session not found: ${sessionId}`);
+    }
+    if (session.kind === 'browser') {
+      if (fast) {
+        await this.browser.fastInput(sessionId, event);
+        return {
+          ok: true,
+          url: this.browser.getCurrentUrl(sessionId) ?? session.currentUrl ?? '',
+          snapshot: null,
+        };
+      }
+      return this.browser.interactiveInput(sessionId, event);
+    }
+
+    // Desktop session click / typing / key routing via PolicyStore + FocusArbiter.
+    if (event.type === 'click') {
+      await this.desktop.act({
+        sessionId,
+        action: event.button === 'right' ? 'right_click' : 'click',
+        x: event.x,
+        y: event.y,
+        delivery: 'auto',
+      });
+    } else if (event.type === 'insertText' || event.type === 'type') {
+      await this.desktop.act({ sessionId, action: 'type_text', text: event.text, delivery: 'auto' });
+    } else if (event.type === 'key') {
+      await this.desktop.act({ sessionId, action: 'press_key', key: event.key, delivery: 'auto' });
+    }
+    return {
+      ok: true,
+      url: '',
+      snapshot: this.sessions.getSnapshot(sessionId),
+    };
+  }
+
   async dispatchRpc(
     method: string,
     params: Record<string, unknown> = {},
@@ -455,6 +499,7 @@ export class AgentDeskHub {
           Boolean(params.probeDesktop),
           Boolean(params.includeAllThumbnails),
           Boolean(params.includeAuthToken),
+          typeof params.namespace === 'string' ? params.namespace : undefined,
         );
 
       case 'daemon_shutdown':
@@ -489,10 +534,20 @@ export class AgentDeskHub {
         );
 
       case 'browser.interactiveInput':
-        return this.browser.interactiveInput(
+        return this.handleInteractiveInput(
           String(params.sessionId),
           params as unknown as InteractiveInputEvent,
+          false,
         );
+
+      case 'browser.startTrace':
+        return this.browser.startTrace(String(params.sessionId), {
+          screenshots: typeof params.screenshots === 'boolean' ? params.screenshots : undefined,
+          snapshots: typeof params.snapshots === 'boolean' ? params.snapshots : undefined,
+        });
+
+      case 'browser.stopTrace':
+        return this.browser.stopTrace(String(params.sessionId));
 
       case 'observer.getFrame':
         return this.getFastFrame(String(params.sessionId));
@@ -533,6 +588,8 @@ export class AgentDeskHub {
           label: typeof params.label === 'string' ? params.label : undefined,
           clientName:
             typeof params.clientName === 'string' ? params.clientName : undefined,
+          namespace:
+            typeof params.namespace === 'string' ? params.namespace : undefined,
           preset:
             typeof params.preset === 'string'
               ? (params.preset as DevicePreset)
@@ -653,6 +710,8 @@ export class AgentDeskHub {
         return this.desktop.inspectWindow({
           sessionId:
             typeof params.sessionId === 'string' ? params.sessionId : undefined,
+          namespace:
+            typeof params.namespace === 'string' ? params.namespace : undefined,
           pid: Number(params.pid),
           windowId: Number(params.windowId),
           app: typeof params.app === 'string' ? params.app : undefined,
@@ -688,7 +747,10 @@ export class AgentDeskHub {
             focusQueueLength: this.focusArbiter.getQueueLength(),
           },
           desktopDriver: await this.desktop.getStatus(Boolean(params.probeDesktop)),
-          sessions: this.sessions.list(false),
+          sessions: this.sessions.list(
+            false,
+            typeof params.namespace === 'string' ? params.namespace : undefined,
+          ),
           pendingApprovals: this.policies.listApprovals(false),
           profiles: await this.browser.listProfiles(),
         };

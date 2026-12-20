@@ -18,6 +18,7 @@ export interface DesktopBackendOptions {
 
 export interface DesktopActInput {
   sessionId?: string;
+  namespace?: string;
   app?: string;
   pid?: number;
   windowId?: number;
@@ -36,6 +37,7 @@ export interface DesktopActInput {
 
 export interface DesktopRunStepsInput {
   sessionId?: string;
+  namespace?: string;
   app?: string;
   pid?: number;
   windowId?: number;
@@ -372,6 +374,7 @@ export class DesktopBackend {
 
   async inspectWindow(params: {
     sessionId?: string;
+    namespace?: string;
     pid: number;
     windowId: number;
     app?: string;
@@ -395,6 +398,7 @@ export class DesktopBackend {
         kind: 'desktop',
         label: params.app || `Window ${params.windowId}`,
         clientName: 'mcp-client',
+        namespace: params.namespace,
         targetApp: params.app,
         targetPid: params.pid,
         targetWindowId: params.windowId,
@@ -544,6 +548,7 @@ export class DesktopBackend {
         kind: 'desktop',
         label: input.app || `Desktop ${input.pid ?? ''}`.trim(),
         clientName: 'mcp-client',
+        namespace: input.namespace,
         targetApp: input.app,
         targetPid: input.pid,
         targetWindowId: input.windowId,
@@ -760,6 +765,7 @@ export class DesktopBackend {
         kind: 'desktop',
         label: input.app || `Desktop ${input.pid ?? ''}`.trim(),
         clientName: 'mcp-client',
+        namespace: input.namespace,
         targetApp: input.app,
         targetPid: input.pid,
         targetWindowId: input.windowId,

@@ -223,9 +223,9 @@ Embed Agent Desk directly into internal platforms (such as **KB Labs Agents + St
 
 | Subpath | Environment | Purpose |
 | --- | --- | --- |
-| `agent-desk/client` | Node / Backend | Typed `AgentDeskClient` over HTTP RPC, binary `/frame.jpg`, and `metaOnly` SSE (zero MCP) |
-| `agent-desk/viewport` | Browser (pure, 0 Node deps) | `createAgentDeskWebClient` + headless `attachViewportController` for native **`<canvas>` Retina `2×`** rendering (`createImageBitmap`), exact pointer mapping, Cyrillic/`Cmd+V` input, scroll, Auto-Fit & pin mode |
-| `agent-desk/proxy` | Node Backend | Zero-dep `createAgentDeskProxy` mounting `/api/agent-desk/*` with server-side Bearer injection & zero-buffering SSE/JPEG streaming |
+| `agent-desk/client` | Node / Backend | Typed `AgentDeskClient` over HTTP RPC, binary `/frame.jpg`, `metaOnly` SSE, `defaultNamespace`, Vault CRUD & Playwright traces (zero MCP) |
+| `agent-desk/viewport` | Browser (pure, 0 Node deps) | `createAgentDeskWebClient` + headless `attachViewportController` with **dual-mode binary WebSocket (`preview` ~5 FPS ↔ `interactive` 60 FPS Retina `2×`)**, `<canvas>` (`createImageBitmap`), drag/hover/Cyrillic/`Cmd+V`, Auto-Fit & pin mode |
+| `agent-desk/proxy` | Node Backend | Zero-dep `createAgentDeskProxy` (HTTP/SSE + `.handleUpgrade` WebSocket) with server-side Bearer auth & optional `namespace` scoping |
 | `agent-desk/core` | Node (in-process) | `AgentDeskHub`, `BrowserPool`, `DesktopBackend`, `FocusArbiter`, `PolicyStore`, `KeychainVault` |
 | `agent-desk/types` | Any | Shared TypeScript contracts |
 

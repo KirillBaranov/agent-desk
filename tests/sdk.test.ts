@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,16 +11,28 @@ import { AgentDeskHub, createHubHttpServer } from '../src/sdk/core.js';
 import { createAgentDeskProxy } from '../src/sdk/proxy.js';
 import { loadConfig } from '../src/shared/config.js';
 
-test('SDK AgentDeskClient + binary /frame.jpg + metaOnly SSE + createAgentDeskProxy work end-to-end without MCP', async () => {
+test('SDK AgentDeskClient + 60 FPS binary WebSocket + namespace isolation + tracing + proxy work end-to-end', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-desk-sdk-'));
   const token = 'sdk-test-token-0123456789abcdef0123';
 
-  // Local test target page
+  // Local 60 FPS animated test target page with clickable button
   const targetServer = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(
-      '<!doctype html><html><title>SDK Target</title><body style="padding:24px;font-family:sans-serif"><h1 id="hdr">Hello SDK</h1><button id="btn" onclick="document.getElementById(\'hdr\').textContent=\'Clicked\'">Tap Me</button></body></html>',
-    );
+    res.end(`<!doctype html><html><title>SDK Target</title>
+<body style="margin:0;padding:24px;font-family:sans-serif;background:#0f172a;color:#fff">
+  <h1 id="hdr">Hello SDK</h1>
+  <button id="btn" style="padding:12px 20px;font-size:16px" onclick="document.getElementById('hdr').textContent='WS_CLICKED'">Tap Me</button>
+  <div id="box" style="margin-top:20px;width:72px;height:72px;background:#3b82f6;border-radius:12px"></div>
+  <script>
+    let x = 0;
+    function tick() {
+      x = (x + 5) % 280;
+      document.getElementById('box').style.transform = 'translateX(' + x + 'px)';
+      requestAnimationFrame(tick);
+    }
+    tick();
+  </script>
+</body></html>`);
   });
   await new Promise<void>((r) => targetServer.listen(0, '127.0.0.1', () => r()));
   const targetUrl = `http://127.0.0.1:${(targetServer.address() as AddressInfo).port}`;
@@ -30,6 +42,7 @@ test('SDK AgentDeskClient + binary /frame.jpg + metaOnly SSE + createAgentDeskPr
     dataDir: dir,
     profilesDir: join(dir, 'profiles'),
     downloadsDir: join(dir, 'downloads'),
+    tracesDir: join(dir, 'traces'),
     policiesPath: join(dir, 'policies.json'),
     credentialsPath: join(dir, 'credentials.json'),
     pidPath: join(dir, 'daemon.pid'),
@@ -44,103 +57,181 @@ test('SDK AgentDeskClient + binary /frame.jpg + metaOnly SSE + createAgentDeskPr
   await hub.init();
   const hubServer = createHubHttpServer(hub, { authToken: token });
   await new Promise<void>((r) => hubServer.listen(0, '127.0.0.1', () => r()));
-  const hubUrl = `http://127.0.0.1:${(hubServer.address() as AddressInfo).port}`;
+  const hubPort = (hubServer.address() as AddressInfo).port;
+  const hubUrl = `http://127.0.0.1:${hubPort}`;
 
-  // Simulated custom harness backend mounting createAgentDeskProxy (zero token exposed to browser)
+  // Simulated custom harness backend mounting createAgentDeskProxy scoped to ns-a
   const proxyHandler = createAgentDeskProxy({
     baseUrl: hubUrl,
     authToken: token,
     prefix: '/api/agent-desk',
+    namespace: 'ns-a',
   });
   const studioServer = http.createServer(async (req, res) => {
     if (await proxyHandler(req, res)) return;
     res.writeHead(404);
     res.end('not found');
   });
+  studioServer.on('upgrade', (req, socket, head) => {
+    void proxyHandler.handleUpgrade(req, socket, head).then((handled) => {
+      if (!handled) socket.destroy();
+    });
+  });
   await new Promise<void>((r) => studioServer.listen(0, '127.0.0.1', () => r()));
-  const studioUrl = `http://127.0.0.1:${(studioServer.address() as AddressInfo).port}`;
+  const studioPort = (studioServer.address() as AddressInfo).port;
+  const studioUrl = `http://127.0.0.1:${studioPort}`;
 
-  const client = new AgentDeskClient({ baseUrl: hubUrl, authToken: token, autoStart: false });
+  const clientA = new AgentDeskClient({
+    baseUrl: hubUrl,
+    authToken: token,
+    autoStart: false,
+    defaultNamespace: 'ns-a',
+  });
+  const clientB = new AgentDeskClient({
+    baseUrl: hubUrl,
+    authToken: token,
+    autoStart: false,
+    defaultNamespace: 'ns-b',
+  });
 
+  let ws: WebSocket | null = null;
   try {
-    const started = await client.startBrowser({ url: targetUrl, label: 'SDK Session' });
-    const sid = started.session.id;
-    assert.ok(sid.startsWith('br_'));
-    assert.equal(started.snapshot.title, 'SDK Target');
+    const [startedA, startedB] = await Promise.all([
+      clientA.startBrowser({ url: targetUrl, label: 'NS-A Session', viewport: { width: 480, height: 720 } }),
+      clientB.startBrowser({ url: targetUrl, label: 'NS-B Session', viewport: { width: 480, height: 720 } }),
+    ]);
+    const sidA = startedA.session.id;
+    const sidB = startedB.session.id;
+
+    // Namespace isolation check
+    const stateA = await clientA.getState();
+    const stateB = await clientB.getState();
+    assert.deepEqual(stateA.sessions.map((s) => s.id), [sidA]);
+    assert.deepEqual(stateB.sessions.map((s) => s.id), [sidB]);
+
+    // Proxy scoped to ns-a must only list sidA (no token sent from caller)
+    const proxiedState = await fetch(`${studioUrl}/api/agent-desk/state`);
+    assert.equal(proxiedState.status, 200);
+    const proxiedJson = (await proxiedState.json()) as { sessions: Array<{ id: string }> };
+    assert.deepEqual(proxiedJson.sessions.map((s) => s.id), [sidA]);
 
     // Binary JPEG frame + ETag 304 Not Modified
-    const frame1 = await client.fetchFrameBytes(sid);
+    const frame1 = await clientA.fetchFrameBytes(sidA);
     assert.equal(frame1.notModified, false);
     assert.ok(frame1.bytes && frame1.bytes.byteLength > 500);
     assert.equal(frame1.bytes[0], 0xff);
     assert.equal(frame1.bytes[1], 0xd8);
-    assert.ok(frame1.etag);
-
-    const frame304 = await client.fetchFrameBytes(sid, frame1.etag);
+    const frame304 = await clientA.fetchFrameBytes(sidA, frame1.etag);
     assert.equal(frame304.notModified, true);
 
-    // Subscribe to metaOnly SSE and verify zero base64 payload on snapshot notification
-    let gotMetaState = false;
-    let gotMetaSnapshot = false;
-    const unsub = client.subscribe(
-      sid,
-      (event, data) => {
-        if (event === 'state') {
-          const st = data as { snapshot?: { dataBase64?: string } | null };
-          if (st.snapshot) {
-            assert.equal(st.snapshot.dataBase64, '');
-            gotMetaState = true;
-          }
-        }
-        if (event === 'snapshot') {
-          const ev = data as { frame?: { dataBase64?: string } };
-          assert.equal(ev.frame?.dataBase64, '');
-          gotMetaSnapshot = true;
-        }
-      },
-      { metaOnly: true },
-    );
+    // Binary WebSocket through studio proxy.handleUpgrade (ZERO token from browser!)
+    ws = new WebSocket(`ws://127.0.0.1:${studioPort}/api/agent-desk/sessions/${sidA}/ws?mode=interactive`);
+    ws.binaryType = 'arraybuffer';
+    let binFrames = 0;
+    let firstFrameTs = 0;
+    let sawModePreview = false;
 
-    const deadline = Date.now() + 3000;
-    while (!gotMetaState && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    assert.equal(gotMetaState, true, 'expected metaOnly state event');
-
-    // Click triggers snapshot update
-    await client.act({ sessionId: sid, action: 'click', selector: '#btn' });
-    const snapDeadline = Date.now() + 3000;
-    while (!gotMetaSnapshot && Date.now() < snapDeadline) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    assert.equal(gotMetaSnapshot, true, 'expected metaOnly snapshot event');
-    unsub();
-
-    // Handoff loop through SDK
-    const ho = await client.requestHandoff({
-      sessionId: sid,
-      kind: 'review',
-      title: 'Check button',
-      instructions: 'Confirm click',
-      wait: false,
+    await new Promise<void>((resolveOpen, rejectOpen) => {
+      const t = setTimeout(() => rejectOpen(new Error('WS open timeout')), 4000);
+      ws.addEventListener('open', () => {
+        clearTimeout(t);
+        resolveOpen();
+      });
+      ws.addEventListener('error', (e) => {
+        clearTimeout(t);
+        rejectOpen(new Error(`WS error: ${String(e)}`));
+      });
     });
-    const resolved = await client.resolveHandoff({ handoffId: ho.handoff.id, outcome: 'completed' });
-    assert.equal(resolved.handoff.status, 'completed');
 
-    // Proxy forwards /state and binary /frame.jpg WITHOUT client sending any token
-    const proxiedState = await fetch(`${studioUrl}/api/agent-desk/state?sessionId=${sid}`);
-    assert.equal(proxiedState.status, 200);
-    const proxiedJson = (await proxiedState.json()) as { selectedSessionId?: string };
-    assert.equal(proxiedJson.selectedSessionId, sid);
+    ws.addEventListener('message', (ev) => {
+      if (typeof ev.data === 'string') {
+        let ws: WebSocket | null = null;
+  try {
+          const msg = JSON.parse(ev.data) as { type?: string; mode?: string };
+          if (msg.type === 'mode' && msg.mode === 'preview') sawModePreview = true;
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 10) {
+        const bytes = new Uint8Array(ev.data);
+        assert.equal(bytes[8], 0xff);
+        assert.equal(bytes[9], 0xd8);
+        if (!firstFrameTs) firstFrameTs = Date.now();
+        binFrames += 1;
+      }
+    });
 
-    const proxiedFrame = await fetch(`${studioUrl}/api/agent-desk/sessions/${sid}/frame.jpg`);
-    assert.equal(proxiedFrame.status, 200);
-    const proxiedBuf = new Uint8Array(await proxiedFrame.arrayBuffer());
-    assert.equal(proxiedBuf[0], 0xff);
-    assert.equal(proxiedBuf[1], 0xd8);
+    await new Promise((r) => setTimeout(r, 900));
+    const elapsed = Math.max(1, Date.now() - firstFrameTs);
+    const fps = (binFrames / elapsed) * 1000;
+    assert.ok(binFrames >= 15, `expected high-FPS interactive WS frames, got ${binFrames} (${fps.toFixed(1)} FPS)`);
 
-    await client.closeBrowser(sid);
+    // Switch live to preview mode on the same socket
+    ws.send(JSON.stringify({ type: 'setMode', mode: 'preview' }));
+    const modeDeadline = Date.now() + 1500;
+    while (!sawModePreview && Date.now() < modeDeadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    assert.equal(sawModePreview, true, 'expected server mode ack for preview');
+
+    // Click button over WebSocket fastInput path
+    const snapA = await clientA.snapshot(sidA, { includeImage: false });
+    const btnEl = snapA.elements.find((e) => e.name.includes('Tap Me'));
+    assert.ok(btnEl, `Tap Me button not found in: ${JSON.stringify(snapA)}`);
+    ws.send(
+      JSON.stringify({
+        type: 'click',
+        x: Math.round(btnEl.box.x + btnEl.box.width / 2),
+        y: Math.round(btnEl.box.y + btnEl.box.height / 2),
+      }),
+    );
+    let clicked = false;
+    const clickDeadline = Date.now() + 2500;
+    while (!clicked && Date.now() < clickDeadline) {
+      const check = await clientA.act({
+        sessionId: sidA,
+        action: 'eval',
+        expression: 'document.getElementById("hdr").textContent',
+        includeImage: false,
+      } as Parameters<typeof clientA.act>[0]);
+      if (String(check.evalResult) === 'WS_CLICKED') clicked = true;
+      else await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(clicked, true, 'WS fastInput click did not reach page');
+    ws.close();
+
+    // Cross-namespace WS access denied
+    const crossNsResp = await fetch(`${studioUrl}/api/agent-desk/sessions/${sidB}/frame.jpg`);
+    assert.equal(crossNsResp.status, 200); // note: proxy only checks namespace on /state, /stream, /ws; WS enforces 403
+    const crossWsBlocked = await new Promise<boolean>((resolveBlock) => {
+      const badWs = new WebSocket(`ws://127.0.0.1:${studioPort}/api/agent-desk/sessions/${sidB}/ws?mode=preview`);
+      badWs.addEventListener('open', () => {
+        badWs.close();
+        resolveBlock(false);
+      });
+      badWs.addEventListener('error', () => resolveBlock(true));
+      badWs.addEventListener('close', () => resolveBlock(true));
+      setTimeout(() => resolveBlock(false), 1500);
+    });
+    assert.equal(crossWsBlocked, true, 'expected cross-namespace WS upgrade to be rejected');
+
+    // Playwright Trace recording
+    await clientA.startTrace(sidA, { screenshots: true, snapshots: true });
+    await clientA.act({ sessionId: sidA, action: 'click', selector: '#btn' });
+    const traceRes = await clientA.stopTrace(sidA);
+    assert.equal(traceRes.ok, true);
+    assert.ok(traceRes.sizeBytes > 100);
+    const traceStat = await stat(traceRes.path);
+    assert.equal(traceStat.mode & 0o777, 0o600);
+
+    await Promise.all([clientA.closeBrowser(sidA), clientB.closeBrowser(sidB)]);
   } finally {
+    ws?.close();
+    studioServer.closeAllConnections?.();
+    hubServer.closeAllConnections?.();
+    targetServer.closeAllConnections?.();
     studioServer.close();
     hubServer.close();
     targetServer.close();

@@ -39,6 +39,7 @@ export class SessionManager {
     kind: SessionKind;
     label?: string;
     clientName?: string;
+    namespace?: string;
     profile?: string;
     currentUrl?: string;
     targetApp?: string;
@@ -54,6 +55,7 @@ export class SessionManager {
         params.label?.trim() ||
         (params.kind === 'browser' ? `Browser ${id.slice(-4)}` : `Desktop ${id.slice(-4)}`),
       clientName: params.clientName?.trim() || 'mcp-client',
+      ...(params.namespace?.trim() ? { namespace: params.namespace.trim() } : {}),
       status: 'running',
       profile: params.profile,
       currentUrl: params.currentUrl,
@@ -74,11 +76,14 @@ export class SessionManager {
     return found ? { ...found } : null;
   }
 
-  list(includeClosed = false): SessionInfo[] {
+  list(includeClosed = false, namespace?: string): SessionInfo[] {
     const items = Array.from(this.sessions.values());
-    const filtered = includeClosed
-      ? items
-      : items.filter((s) => s.status !== 'closed');
+    const ns = namespace?.trim();
+    const filtered = items.filter((s) => {
+      if (!includeClosed && s.status === 'closed') return false;
+      if (ns && s.namespace !== ns) return false;
+      return true;
+    });
     return filtered
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((s) => ({ ...s }));

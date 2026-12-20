@@ -7,11 +7,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Dual-mode binary WebSocket streaming (`GET /api/sessions/:id/ws`)** powered by zero-dependency RFC 6455 `MiniWebSocket` (`src/daemon/ws-mini.ts`) with drop-on-backpressure:
+  - `preview` mode (~5 FPS, quality 88) for passive viewing;
+  - `interactive` mode (up to **60 FPS native Retina `2×`** via `--force-device-scale-factor=2`, quality 82) with automatic switch on hover/focus/click/scroll/typing and idle fallback after 3s.
+- Zero-sleep `fastInput` path supporting `mousemove`, `mousedown`, `mouseup`, `click`, `wheel`, `insertText`, and `key` over WebSocket.
+- Built-in Observer UI (`src/ui/main.ts`) upgraded to binary WebSocket with automatic `preview ↔ interactive` switching.
+- Optional logical **`namespace`** isolation across `SessionManager`, `BrowserPool`, `DesktopBackend`, `AgentDeskHub`, SSE/WS routes, `AgentDeskClient`, and `createAgentDeskProxy`.
+- `createAgentDeskProxy.handleUpgrade` for server-side authenticated WebSocket proxying.
+- Desktop click/typing/key routing in `handleInteractiveInput` via `PolicyStore` & `FocusArbiter`.
+- Playwright trace recording (`startTrace` / `stopTrace` saving `0600` `.zip` archives into `~/.agent-desk/traces/`).
+- Vault CRUD helpers (`saveCredential`, `deleteCredential`) on `AgentDeskClient` and `createAgentDeskWebClient`.
 - TypeScript SDK subpath exports (`agent-desk`, `agent-desk/client`, `agent-desk/viewport`, `agent-desk/proxy`, `agent-desk/core`, `agent-desk/types`) with emitted `.d.ts` declarations (`declaration: true`).
-- Pure-browser `attachViewportController` supporting direct Retina `2×` `<canvas>` rendering (`createImageBitmap`), exact pointer mapping, Cyrillic/`Cmd+V` buffering, Auto-Fit `ResizeObserver`, and pin mode.
-- Zero-dependency `createAgentDeskProxy` Node HTTP/SSE reverse proxy helper keeping `auth-token` strictly server-side.
-- Binary JPEG endpoint `GET /api/sessions/:id/frame.jpg` with `ETag` (`304 Not Modified`) and `?metaOnly=1` SSE frame-notification mode for lower latency and ~33% less bandwidth.
-- End-to-end SDK + proxy + browser-bundle purity tests (`tests/sdk.test.ts`).
+- Binary JPEG endpoint `GET /api/sessions/:id/frame.jpg` with `ETag` (`304 Not Modified`) and `?metaOnly=1` SSE frame-notification mode.
+- End-to-end SDK + 60 FPS WebSocket + `namespace` + trace + proxy + browser-bundle purity tests (`tests/sdk.test.ts`).
 
 ## [0.2.0] - 2026-12-20
 

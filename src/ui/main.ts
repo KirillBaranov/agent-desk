@@ -61,6 +61,69 @@ let lastWheelTs = 0;
 let toastTimer: number | null = null;
 let lastPinnedText: string | null = null;
 let lastPinnedLabel: string | null = null;
+let liveWs: WebSocket | null = null;
+let liveWsReady = false;
+let liveWsSessionId: string | null = null;
+let liveWsMode: 'preview' | 'interactive' = 'preview';
+let liveWsIdleTimer: number | null = null;
+let liveBlobUrl: string | null = null;
+let lastMoveTs = 0;
+
+function setLiveWsMode(next: 'preview' | 'interactive'): void {
+  if (next === 'interactive') {
+    if (liveWsIdleTimer !== null) window.clearTimeout(liveWsIdleTimer);
+    liveWsIdleTimer = window.setTimeout(() => setLiveWsMode('preview'), 3000);
+  } else if (liveWsIdleTimer !== null) {
+    window.clearTimeout(liveWsIdleTimer);
+    liveWsIdleTimer = null;
+  }
+  if (liveWsMode === next) return;
+  liveWsMode = next;
+  if (liveWs && liveWs.readyState === WebSocket.OPEN) {
+    liveWs.send(JSON.stringify({ type: 'setMode', mode: next }));
+  }
+}
+
+function connectLiveWs(sessionId: string | null): void {
+  if (mode !== 'web' || !sessionId || typeof WebSocket === 'undefined') return;
+  if (liveWsSessionId === sessionId && liveWs && liveWs.readyState <= WebSocket.OPEN) return;
+  liveWs?.close();
+  liveWs = null;
+  liveWsReady = false;
+  liveWsSessionId = sessionId;
+  liveWsMode = 'preview';
+
+  const active = currentState?.sessions.find((s) => s.id === sessionId);
+  if (!active || active.kind !== 'browser') return;
+
+  const wsBase = window.location.origin.replace(/^http/i, 'ws');
+  const qs = webAuthToken ? `&token=${encodeURIComponent(webAuthToken)}` : '';
+  const sock = new WebSocket(`${wsBase}/api/sessions/${encodeURIComponent(sessionId)}/ws?mode=preview${qs}`);
+  sock.binaryType = 'arraybuffer';
+  liveWs = sock;
+
+  sock.onopen = () => {
+    liveWsReady = true;
+  };
+  sock.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
+      const blob = new Blob([ev.data.slice(8)], { type: 'image/jpeg' });
+      const nextUrl = URL.createObjectURL(blob);
+      const img = el<HTMLImageElement>('snapshot-img');
+      img.src = nextUrl;
+      img.classList.remove('hidden');
+      el<HTMLElement>('no-snapshot').classList.add('hidden');
+      if (liveBlobUrl) URL.revokeObjectURL(liveBlobUrl);
+      liveBlobUrl = nextUrl;
+    }
+  };
+  sock.onclose = () => {
+    liveWsReady = false;
+  };
+  sock.onerror = () => {
+    liveWsReady = false;
+  };
+}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -347,6 +410,11 @@ async function callInteractiveInput(
   sessionId: string,
   event: InteractiveInputEvent,
 ): Promise<SnapshotFrame | null> {
+  if (mode === 'web' && liveWs && liveWsReady && liveWs.readyState === WebSocket.OPEN) {
+    setLiveWsMode('interactive');
+    liveWs.send(JSON.stringify(event));
+    return null;
+  }
   if (mode === 'mcp' && mcpApp) {
     const res = await mcpApp.callServerTool({
       name: 'observer_interactive_input',
@@ -1059,6 +1127,25 @@ function wireControls(): void {
     if (nextFrame) renderSnapshot(nextFrame);
   };
 
+  el<HTMLImageElement>('snapshot-img').onmouseenter = () => {
+    if (mode === 'web' && liveWsReady && !pinMode) setLiveWsMode('interactive');
+  };
+  el<HTMLImageElement>('snapshot-img').onmousemove = (ev) => {
+    if (mode !== 'web' || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN || pinMode) return;
+    const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
+    if (!active || active.kind !== 'browser' || active.liveWindowOpen || !currentState?.snapshot) return;
+    const now = Date.now();
+    if (now - lastMoveTs < 30) return;
+    lastMoveTs = now;
+    setLiveWsMode('interactive');
+    const coords = mapImageClickToViewport(
+      ev.currentTarget as HTMLImageElement,
+      ev,
+      currentState.snapshot.width,
+      currentState.snapshot.height,
+    );
+    if (coords) liveWs.send(JSON.stringify({ type: 'mousemove', x: coords.x, y: coords.y }));
+  };
   el<HTMLImageElement>('snapshot-img').onclick = (ev) => void handleImageClick(ev, 1);
   el<HTMLImageElement>('snapshot-img').ondblclick = (ev) => void handleImageClick(ev, 2);
 
@@ -1067,7 +1154,8 @@ function wireControls(): void {
     if (!active || active.kind !== 'browser' || pinMode || active.liveWindowOpen) return;
     ev.preventDefault();
     const now = Date.now();
-    if (now - lastWheelTs < 80) return;
+    const throttleMs = liveWsReady ? 24 : 80;
+    if (now - lastWheelTs < throttleMs) return;
     lastWheelTs = now;
     void callInteractiveInput(active.id, {
       type: 'wheel',
@@ -1148,20 +1236,29 @@ async function boot(): Promise<void> {
   }
 
   await refreshState();
+  connectLiveWs(selectedSessionId);
   try {
     const streamTarget = initialPathSessionId || 'all';
-    const tokenQs = webAuthToken ? `?token=${encodeURIComponent(webAuthToken)}` : '';
-    const es = new EventSource(`/api/sessions/${encodeURIComponent(streamTarget)}/stream${tokenQs}`);
+    const qs = new URLSearchParams({ metaOnly: '1' });
+    if (webAuthToken) qs.set('token', webAuthToken);
+    const es = new EventSource(`/api/sessions/${encodeURIComponent(streamTarget)}/stream?${qs.toString()}`);
     es.addEventListener('state', (ev) => {
-      render(JSON.parse((ev as MessageEvent).data) as ObserverStatePayload);
+      const st = JSON.parse((ev as MessageEvent).data) as ObserverStatePayload;
+      render(st);
+      connectLiveWs(selectedSessionId);
     });
     es.addEventListener('snapshot', (ev) => {
+      if (liveWsReady) return;
       const parsed = JSON.parse((ev as MessageEvent).data) as {
         sessionId: string;
         frame: SnapshotFrame;
       };
       if (!selectedSessionId || parsed.sessionId === selectedSessionId) {
-        renderSnapshot(parsed.frame);
+        if (parsed.frame.dataBase64) renderSnapshot(parsed.frame);
+        else {
+          const authQs = webAuthToken ? `?token=${encodeURIComponent(webAuthToken)}` : '';
+          el<HTMLImageElement>('snapshot-img').src = `/api/sessions/${encodeURIComponent(parsed.sessionId)}/frame.jpg${authQs}${authQs ? '&' : '?'}ts=${parsed.frame.ts}`;
+        }
       }
     });
     const debouncedRefresh = () => void refreshState();

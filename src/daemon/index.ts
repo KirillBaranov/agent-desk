@@ -15,9 +15,11 @@ async function main(): Promise<void> {
   await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
   await mkdir(config.profilesDir, { recursive: true, mode: 0o700 });
   await mkdir(config.downloadsDir, { recursive: true, mode: 0o700 });
+  await mkdir(config.tracesDir, { recursive: true, mode: 0o700 });
   await chmod(config.dataDir, 0o700).catch(() => {});
   await chmod(config.profilesDir, 0o700).catch(() => {});
   await chmod(config.downloadsDir, 0o700).catch(() => {});
+  await chmod(config.tracesDir, 0o700).catch(() => {});
 
   const authToken = randomBytes(32).toString('hex');
   const version = getPackageVersion(distDir);

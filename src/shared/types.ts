@@ -1,5 +1,6 @@
 export type SessionKind = 'browser' | 'desktop';
 export type SessionStatus = 'running' | 'paused' | 'waiting_approval' | 'waiting_human' | 'closed';
+export type StreamMode = 'preview' | 'interactive';
 export type DevicePreset = 'mobile' | 'tablet' | 'desktop';
 export type ColorScheme = 'light' | 'dark' | 'no-preference';
 export type HandoffKind = 'login' | '2fa' | 'captcha' | 'review' | 'desktop_action';
@@ -111,6 +112,7 @@ export interface SessionInfo {
   kind: SessionKind;
   label: string;
   clientName: string;
+  namespace?: string;
   status: SessionStatus;
   profile?: string;
   currentUrl?: string;
@@ -240,6 +242,9 @@ export interface BrowserTabInfo {
 
 export type InteractiveInputEvent =
   | { type: 'click'; x: number; y: number; button?: 'left' | 'right'; clickCount?: number }
+  | { type: 'mousedown'; x: number; y: number; button?: 'left' | 'right' }
+  | { type: 'mouseup'; x: number; y: number; button?: 'left' | 'right' }
+  | { type: 'mousemove'; x: number; y: number }
   | { type: 'insertText'; text: string }
   | { type: 'type'; text: string }
   | { type: 'key'; key: string }

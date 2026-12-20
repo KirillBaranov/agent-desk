@@ -1,12 +1,14 @@
 import type {
   ApprovalDecision,
   ColorScheme,
+  DevCredentialMeta,
   DevicePreset,
   InteractiveInputEvent,
   LayoutAuditResult,
   ObserverStatePayload,
   SessionControlAction,
   SnapshotFrame,
+  StreamMode,
 } from '../shared/types.js';
 
 export interface AgentDeskWebClientOptions {
@@ -64,6 +66,15 @@ export interface AgentDeskWebClient {
     saveProfile?: string,
   ): Promise<{ ok: boolean; url?: string }>;
   resolveApproval(approvalId: string, decision: ApprovalDecision): Promise<{ ok: boolean }>;
+  saveCredential(input: {
+    origin: string;
+    label: string;
+    username: string;
+    password: string;
+    autoApprove?: boolean;
+  }): Promise<{ ok: boolean; credential: DevCredentialMeta }>;
+  deleteCredential(id: string): Promise<{ ok: boolean }>;
+  getWsUrl(sessionId: string, mode?: StreamMode): string;
   openStream(
     sessionId: string | 'all',
     handlers: StreamHandlers,
@@ -198,6 +209,33 @@ export function createAgentDeskWebClient(
       return (await resp.json()) as { ok: boolean };
     },
 
+    async saveCredential(input) {
+      const resp = await fetch(apiUrl('/credentials'), {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(input),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return (await resp.json()) as { ok: boolean; credential: DevCredentialMeta };
+    },
+
+    async deleteCredential(id) {
+      const resp = await fetch(apiUrl(`/credentials/${encodeURIComponent(id)}`), {
+        method: 'DELETE',
+        headers: buildHeaders(),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return (await resp.json()) as { ok: boolean };
+    },
+
+    getWsUrl(sessionId, mode = 'preview') {
+      const resolvedBase = baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:47821');
+      const wsBase = resolvedBase.replace(/^http/i, 'ws');
+      const qs = new URLSearchParams({ mode });
+      if (token) qs.set('token', token);
+      return `${wsBase}${apiPrefix}/sessions/${encodeURIComponent(sessionId)}/ws?${qs.toString()}`;
+    },
+
     openStream(sessionId, handlers, streamOpts = {}) {
       const qs = new URLSearchParams();
       if (streamOpts.metaOnly) qs.set('metaOnly', '1');
@@ -252,10 +290,15 @@ export interface ViewportControllerOptions {
   /** Alternative rendering target if you prefer an <img> element. */
   img?: HTMLImageElement;
   autoFit?: boolean;
-  /** Use lightweight metaOnly SSE + binary /frame.jpg fetching (default: true). */
+  /** Use binary WebSocket with automatic preview (~5 FPS) ↔ interactive (60 FPS) switching (default: true). */
+  useWebSocket?: boolean;
+  /** Use lightweight metaOnly SSE + binary /frame.jpg fallback when WebSocket is unavailable (default: true). */
   binaryFrames?: boolean;
+  /** Idle ms before dropping from interactive 60 FPS back to preview ~5 FPS (default: 3000). */
+  interactiveIdleMs?: number;
   onState?: (state: ObserverStatePayload) => void;
   onFrame?: (meta: { width: number; height: number; ts: number }) => void;
+  onModeChange?: (mode: StreamMode) => void;
   onPinned?: (audit: LayoutAuditResult) => void;
   onError?: (err: unknown) => void;
 }
@@ -264,6 +307,7 @@ export interface ViewportController {
   destroy(): void;
   setAutoFit(enabled: boolean): void;
   setPinMode(enabled: boolean): void;
+  setStreamMode(mode: StreamMode): void;
   setPreset(preset: DevicePreset): Promise<void>;
   reload(): Promise<void>;
   control(action: SessionControlAction, profileName?: string): Promise<void>;
@@ -317,7 +361,13 @@ export function attachViewportController(
 
   let autoFit = options.autoFit ?? true;
   let pinMode = false;
-  let binaryFrames = options.binaryFrames ?? true;
+  const binaryFrames = options.binaryFrames ?? true;
+  const useWebSocket = options.useWebSocket ?? true;
+  const interactiveIdleMs = options.interactiveIdleMs ?? 3000;
+  let currentMode: StreamMode = 'preview';
+  let idleModeTimer: number | null = null;
+  let ws: WebSocket | null = null;
+  let wsReady = false;
   let frameWidth = 1280;
   let frameHeight = 800;
   let lastEtag: string | undefined;
@@ -330,7 +380,34 @@ export function attachViewportController(
   let lastFitW = 0;
   let lastFitH = 0;
   let lastWheelTs = 0;
+  let lastMoveTs = 0;
   let destroyed = false;
+
+  const setStreamMode = (next: StreamMode) => {
+    if (next === 'interactive') {
+      if (idleModeTimer !== null) window.clearTimeout(idleModeTimer);
+      idleModeTimer = window.setTimeout(() => {
+        if (!destroyed) setStreamMode('preview');
+      }, interactiveIdleMs);
+    } else if (idleModeTimer !== null) {
+      window.clearTimeout(idleModeTimer);
+      idleModeTimer = null;
+    }
+    if (currentMode === next) return;
+    currentMode = next;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'setMode', mode: next }));
+    }
+    options.onModeChange?.(next);
+  };
+
+  const sendInputFast = (event: InteractiveInputEvent) => {
+    if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(event));
+      return;
+    }
+    void client.sendInput(sessionId, event).catch((err) => options.onError?.(err));
+  };
 
   const targetEl: HTMLElement = (canvas ?? img)!;
 
@@ -479,17 +556,61 @@ export function attachViewportController(
     if (!pendingText || destroyed) return;
     const text = pendingText;
     pendingText = '';
-    try {
-      await client.sendInput(sessionId, { type: 'insertText', text });
-    } catch (err) {
-      options.onError?.(err);
-    }
+    setStreamMode('interactive');
+    sendInputFast({ type: 'insertText', text });
   };
 
   const queueText = (text: string) => {
     pendingText += text;
     if (textTimer !== null) window.clearTimeout(textTimer);
-    textTimer = window.setTimeout(() => void flushText(), 45);
+    textTimer = window.setTimeout(() => void flushText(), 25);
+  };
+
+  const onPointerEnter = () => {
+    if (!pinMode) setStreamMode('interactive');
+  };
+
+  const onPointerMove = (ev: MouseEvent) => {
+    if (pinMode) return;
+    setStreamMode('interactive');
+    if (!ws || !wsReady || ws.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    if (now - lastMoveTs < 30) return;
+    lastMoveTs = now;
+    const coords = mapPointerCoords(ev);
+    if (!coords) return;
+    ws.send(JSON.stringify({ type: 'mousemove', x: coords.x, y: coords.y }));
+  };
+
+  const onMouseDown = (ev: MouseEvent) => {
+    if (pinMode) return;
+    setStreamMode('interactive');
+    if (!ws || !wsReady || ws.readyState !== WebSocket.OPEN) return;
+    const coords = mapPointerCoords(ev);
+    if (!coords) return;
+    container.focus({ preventScroll: true });
+    ws.send(
+      JSON.stringify({
+        type: 'mousedown',
+        x: coords.x,
+        y: coords.y,
+        button: ev.button === 2 ? 'right' : 'left',
+      }),
+    );
+  };
+
+  const onMouseUp = (ev: MouseEvent) => {
+    if (pinMode || !ws || !wsReady || ws.readyState !== WebSocket.OPEN) return;
+    const coords = mapPointerCoords(ev);
+    if (!coords) return;
+    ws.send(
+      JSON.stringify({
+        type: 'mouseup',
+        x: coords.x,
+        y: coords.y,
+        button: ev.button === 2 ? 'right' : 'left',
+      }),
+    );
   };
 
   const onClick = (ev: MouseEvent) => {
@@ -502,35 +623,38 @@ export function attachViewportController(
         .catch((err) => options.onError?.(err));
       return;
     }
+    if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+      // mousedown/mouseup already delivered over WS.
+      return;
+    }
+    setStreamMode('interactive');
     container.focus({ preventScroll: true });
-    void client
-      .sendInput(sessionId, {
-        type: 'click',
-        x: coords.x,
-        y: coords.y,
-        clickCount: ev.detail >= 2 ? 2 : 1,
-      })
-      .catch((err) => options.onError?.(err));
+    sendInputFast({
+      type: 'click',
+      x: coords.x,
+      y: coords.y,
+      clickCount: ev.detail >= 2 ? 2 : 1,
+    });
   };
 
   const onWheel = (ev: WheelEvent) => {
     if (pinMode) return;
     ev.preventDefault();
+    setStreamMode('interactive');
     const now = Date.now();
-    if (now - lastWheelTs < 80) return;
+    if (now - lastWheelTs < 24) return;
     lastWheelTs = now;
-    void client
-      .sendInput(sessionId, { type: 'wheel', deltaX: ev.deltaX, deltaY: ev.deltaY })
-      .catch((err) => options.onError?.(err));
+    sendInputFast({ type: 'wheel', deltaX: ev.deltaX, deltaY: ev.deltaY });
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (pinMode) return;
+    setStreamMode('interactive');
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'v') return;
     const mapped = mapKeyboardEvent(ev);
     if (mapped) {
       ev.preventDefault();
-      void flushText().then(() => client.sendInput(sessionId, { type: 'key', key: mapped }));
+      void flushText().then(() => sendInputFast({ type: 'key', key: mapped }));
       return;
     }
     if (ev.key.length === 1 && !ev.metaKey && !ev.ctrlKey) {
@@ -566,6 +690,10 @@ export function attachViewportController(
   if (!container.hasAttribute('tabindex')) {
     container.setAttribute('tabindex', '0');
   }
+  targetEl.addEventListener('pointerenter', onPointerEnter);
+  targetEl.addEventListener('mousemove', onPointerMove);
+  targetEl.addEventListener('mousedown', onMouseDown);
+  targetEl.addEventListener('mouseup', onMouseUp);
   targetEl.addEventListener('click', onClick);
   targetEl.addEventListener('wheel', onWheel, { passive: false });
   container.addEventListener('keydown', onKeyDown);
@@ -577,23 +705,66 @@ export function attachViewportController(
       : null;
   ro?.observe(container);
 
+  // Connect binary WebSocket for 60 FPS interactive / ~5 FPS preview frames.
+  if (useWebSocket && typeof WebSocket !== 'undefined') {
+    try {
+      const sock = new WebSocket(client.getWsUrl(sessionId, 'preview'));
+      sock.binaryType = 'arraybuffer';
+      ws = sock;
+      sock.onopen = () => {
+        wsReady = true;
+      };
+      sock.onmessage = (ev) => {
+        if (destroyed) return;
+        if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
+          const view = new DataView(ev.data);
+          const w = view.getUint16(0, false);
+          const h = view.getUint16(2, false);
+          const ts = view.getUint32(4, false);
+          const jpegBlob = new Blob([ev.data.slice(8)], { type: 'image/jpeg' });
+          if (canvas) {
+            void drawCanvasFrame(jpegBlob, w, h, ts);
+          } else if (img) {
+            const nextUrl = URL.createObjectURL(jpegBlob);
+            img.src = nextUrl;
+            if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
+            activeObjectUrl = nextUrl;
+            frameWidth = w;
+            frameHeight = h;
+            options.onFrame?.({ width: w, height: h, ts });
+          }
+        }
+      };
+      sock.onclose = () => {
+        wsReady = false;
+      };
+      sock.onerror = () => {
+        wsReady = false;
+      };
+    } catch {
+      ws = null;
+    }
+  }
+
+  // Always keep lightweight metaOnly SSE for state, approvals, handoffs & fallback frames.
   const closeStream = client.openStream(
     sessionId,
     {
       onState: (state) => {
         options.onState?.(state);
-        if (state.snapshot) {
+        if (!wsReady && state.snapshot) {
           if (binaryFrames) void renderBinaryFrame();
           else renderInlineFrame(state.snapshot);
         }
       },
       onSnapshot: (_sid, frame) => {
+        if (wsReady) return;
         if (binaryFrames) void renderBinaryFrame();
         else renderInlineFrame(frame);
       },
       onError: (err) => options.onError?.(err),
     },
-    { metaOnly: binaryFrames },
+    { metaOnly: binaryFrames || useWebSocket },
   );
 
   if (autoFit) scheduleAutoFit();
@@ -602,10 +773,17 @@ export function attachViewportController(
     destroy() {
       destroyed = true;
       closeStream();
+      ws?.close();
+      ws = null;
       ro?.disconnect();
+      if (idleModeTimer !== null) window.clearTimeout(idleModeTimer);
       if (textTimer !== null) window.clearTimeout(textTimer);
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
+      targetEl.removeEventListener('pointerenter', onPointerEnter);
+      targetEl.removeEventListener('mousemove', onPointerMove);
+      targetEl.removeEventListener('mousedown', onMouseDown);
+      targetEl.removeEventListener('mouseup', onMouseUp);
       targetEl.removeEventListener('click', onClick);
       targetEl.removeEventListener('wheel', onWheel);
       container.removeEventListener('keydown', onKeyDown);
@@ -618,6 +796,7 @@ export function attachViewportController(
     setPinMode(enabled) {
       pinMode = enabled;
     },
+    setStreamMode,
     async setPreset(preset) {
       autoFit = false;
       await client.configure(sessionId, { preset, lock: true });

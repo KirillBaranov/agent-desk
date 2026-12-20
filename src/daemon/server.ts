@@ -12,6 +12,7 @@ import type {
 } from '../shared/types.js';
 import type { SaveCredentialInput } from './keychain-vault.js';
 import type { AgentDeskHub } from './hub.js';
+import { encodeBinaryFrame, MiniWebSocket } from './ws-mini.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const defaultUiHtmlPath = resolve(__dirname, '..', 'observer.html');
@@ -204,7 +205,7 @@ export function createHubHttpServer(
 ): Server {
   const requiredToken = options.authToken ?? hub.authToken;
 
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     let originHeader: string | undefined;
     try {
       const method = req.method || 'GET';
@@ -304,7 +305,8 @@ export function createHubHttpServer(
         const sessionId = url.searchParams.get('sessionId');
         const probe = url.searchParams.get('probeDesktop') === '1';
         const includeAllThumbs = url.searchParams.get('thumbs') === '1';
-        const state = await hub.getObserverState(sessionId, probe, includeAllThumbs, false);
+        const namespace = url.searchParams.get('namespace') || undefined;
+        const state = await hub.getObserverState(sessionId, probe, includeAllThumbs, false, namespace);
         sendJson(res, 200, state, originHeader);
         return;
       }
@@ -361,6 +363,7 @@ export function createHubHttpServer(
       if (method === 'GET' && streamMatch) {
         const targetId = decodeURIComponent(streamMatch[1]);
         const metaOnly = url.searchParams.get('metaOnly') === '1';
+        const namespace = url.searchParams.get('namespace') || undefined;
         res.writeHead(
           200,
           applyCorsHeaders(
@@ -384,6 +387,7 @@ export function createHubHttpServer(
           false,
           false,
           false,
+          namespace,
         );
         const initialPayload =
           metaOnly && initial.snapshot
@@ -394,15 +398,15 @@ export function createHubHttpServer(
         const screencastIds: string[] = [];
         if (targetId !== 'all') {
           const s = hub.sessions.get(targetId);
-          if (s?.kind === 'browser') {
+          if (s?.kind === 'browser' && (!namespace || s.namespace === namespace)) {
             screencastIds.push(targetId);
-            void hub.browser.startScreencast(targetId);
+            void hub.browser.startScreencast(targetId, 'preview');
           }
         } else if (initial.selectedSessionId) {
           const s = hub.sessions.get(initial.selectedSessionId);
           if (s?.kind === 'browser') {
             screencastIds.push(s.id);
-            void hub.browser.startScreencast(s.id);
+            void hub.browser.startScreencast(s.id, 'preview');
           }
         }
 
@@ -413,6 +417,10 @@ export function createHubHttpServer(
             event.sessionId !== targetId
           ) {
             return;
+          }
+          if (namespace && 'sessionId' in event) {
+            const sess = hub.sessions.get(event.sessionId);
+            if (sess && sess.namespace !== namespace) return;
           }
           if (metaOnly && event.type === 'snapshot') {
             sendEvent('snapshot', {
@@ -434,7 +442,7 @@ export function createHubHttpServer(
           clearInterval(heartbeat);
           unsubscribe();
           for (const sid of screencastIds) {
-            void hub.browser.stopScreencast(sid);
+            void hub.browser.stopScreencast(sid, 'preview');
           }
         });
         return;
@@ -489,7 +497,7 @@ export function createHubHttpServer(
       if (method === 'POST' && inputMatch) {
         const sessionId = decodeURIComponent(inputMatch[1]);
         const body = (await readJsonBody(req)) as unknown as InteractiveInputEvent;
-        const result = await hub.browser.interactiveInput(sessionId, body);
+        const result = await hub.handleInteractiveInput(sessionId, body, false);
         sendJson(res, 200, result, originHeader);
         return;
       }
@@ -585,4 +593,134 @@ export function createHubHttpServer(
       );
     }
   });
+
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', `http://${hub.config.host}:${hub.config.port}`);
+      const wsMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/ws$/);
+      if (!wsMatch) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!isLoopbackHostHeader(req)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const cors = getAllowedCorsOrigin(req, hub.config);
+      if (!cors.allowed) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (requiredToken) {
+        const extracted = extractAuth(req, url);
+        if (!tokensEqual(extracted.token, requiredToken)) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        if (
+          extracted.source === 'cookie' &&
+          String(req.headers['sec-fetch-site'] || '').toLowerCase() === 'cross-site'
+        ) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      const sessionId = decodeURIComponent(wsMatch[1]);
+      const namespace = url.searchParams.get('namespace') || undefined;
+      const session = hub.sessions.get(sessionId);
+      if (!session) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (namespace && session.namespace !== namespace) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const initialMode =
+        url.searchParams.get('mode') === 'interactive' ? 'interactive' : 'preview';
+
+      let detachViewer: () => void = () => {};
+      let setMode: (next: 'preview' | 'interactive') => void = () => {};
+
+      const ws = MiniWebSocket.upgrade(req, socket, head, {
+        onMessage: (text) => {
+          let msg: Record<string, unknown>;
+          try {
+            msg = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (msg.type === 'setMode') {
+            const next = msg.mode === 'interactive' ? 'interactive' : 'preview';
+            setMode(next);
+            ws?.sendText(JSON.stringify({ type: 'mode', mode: next }));
+            return;
+          }
+          if (typeof msg.type === 'string') {
+            void hub
+              .handleInteractiveInput(
+                sessionId,
+                msg as unknown as InteractiveInputEvent,
+                true,
+              )
+              .catch(() => {});
+          }
+        },
+        onClose: () => {
+          detachViewer();
+        },
+      });
+      if (!ws) return;
+
+      // Send latest cached snapshot right away for zero blank-screen startup.
+      const existing = hub.sessions.getSnapshot(sessionId);
+      if (existing?.dataBase64) {
+        ws.sendBinary(
+          encodeBinaryFrame(
+            existing.width,
+            existing.height,
+            existing.ts,
+            Buffer.from(existing.dataBase64, 'base64'),
+          ),
+        );
+      }
+
+      if (session.kind === 'browser') {
+        const viewer = hub.browser.attachBinaryViewer(sessionId, initialMode, (pkt) => {
+          ws.sendBinary(encodeBinaryFrame(pkt.width, pkt.height, pkt.ts, pkt.bytes));
+        });
+        setMode = viewer.setMode;
+        detachViewer = viewer.detach;
+      } else {
+        const unsub = hub.sessions.subscribe((ev) => {
+          if (ev.type === 'snapshot' && ev.sessionId === sessionId && ev.frame.dataBase64) {
+            ws.sendBinary(
+              encodeBinaryFrame(
+                ev.frame.width,
+                ev.frame.height,
+                ev.frame.ts,
+                Buffer.from(ev.frame.dataBase64, 'base64'),
+              ),
+            );
+          }
+        });
+        detachViewer = unsub;
+      }
+
+      ws.sendText(JSON.stringify({ type: 'ready', sessionId, kind: session.kind, mode: initialMode }));
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  return server;
 }

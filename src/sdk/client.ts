@@ -18,6 +18,7 @@ import type {
   SessionInfo,
   SnapshotFrame,
 } from '../shared/types.js';
+import type { SaveCredentialInput } from '../daemon/keychain-vault.js';
 import type {
   BrowserActInput,
   ConfigureBrowserInput,
@@ -34,6 +35,8 @@ export interface AgentDeskClientOptions {
   baseUrl?: string;
   /** Explicit Bearer auth token (skips reading tokenPath). */
   authToken?: string;
+  /** Optional logical namespace isolating this harness/workspace's sessions inside a shared daemon. */
+  defaultNamespace?: string;
   /** Automatically spawn/upgrade the local Hub Daemon on demand (default: true when using default local config). */
   autoStart?: boolean;
   /** Optional partial config overrides. */
@@ -82,9 +85,11 @@ export class AgentDeskClient {
   readonly baseUrl: string;
   private readonly daemon?: DaemonClient;
   private readonly explicitToken?: string;
+  private readonly defaultNamespace?: string;
   private readonly autoStart: boolean;
 
   constructor(options: AgentDeskClientOptions = {}) {
+    this.defaultNamespace = options.defaultNamespace?.trim() || undefined;
     if (options.baseUrl) {
       this.baseUrl = options.baseUrl.replace(/\/$/, '');
       this.explicitToken = options.authToken;
@@ -174,8 +179,11 @@ export class AgentDeskClient {
 
   // ---- Desk & Observer ----
 
-  getStatus(probeDesktop = false): Promise<DeskStatusResult> {
-    return this.call<DeskStatusResult>('desk.status', { probeDesktop });
+  getStatus(probeDesktop = false, namespace = this.defaultNamespace): Promise<DeskStatusResult> {
+    return this.call<DeskStatusResult>('desk.status', {
+      probeDesktop,
+      ...(namespace ? { namespace } : {}),
+    });
   }
 
   getState(
@@ -183,13 +191,35 @@ export class AgentDeskClient {
       sessionId?: string | null;
       probeDesktop?: boolean;
       includeAllThumbnails?: boolean;
+      namespace?: string;
     } = {},
   ): Promise<ObserverStatePayload> {
+    const ns = options.namespace ?? this.defaultNamespace;
     return this.call<ObserverStatePayload>('observer.getState', {
       sessionId: options.sessionId ?? undefined,
       probeDesktop: Boolean(options.probeDesktop),
       includeAllThumbnails: Boolean(options.includeAllThumbnails),
+      ...(ns ? { namespace: ns } : {}),
     });
+  }
+
+  saveCredential(input: SaveCredentialInput): Promise<DevCredentialMeta> {
+    return this.call<DevCredentialMeta>('observer.saveCredential', input as unknown as Record<string, unknown>);
+  }
+
+  deleteCredential(id: string): Promise<{ ok: boolean }> {
+    return this.call<{ ok: boolean }>('observer.deleteCredential', { id });
+  }
+
+  startTrace(
+    sessionId: string,
+    options: { screenshots?: boolean; snapshots?: boolean } = {},
+  ): Promise<{ ok: true; sessionId: string }> {
+    return this.call('browser.startTrace', { sessionId, ...options });
+  }
+
+  stopTrace(sessionId: string): Promise<{ ok: true; path: string; sizeBytes: number }> {
+    return this.call('browser.stopTrace', { sessionId });
   }
 
   getFastFrame(sessionId: string): Promise<{
@@ -290,7 +320,11 @@ export class AgentDeskClient {
     session: SessionInfo;
     snapshot: BrowserSnapshotResult;
   }> {
-    return this.call('browser.start', input as Record<string, unknown>);
+    const ns = input.namespace ?? this.defaultNamespace;
+    return this.call('browser.start', {
+      ...input,
+      ...(ns ? { namespace: ns } : {}),
+    } as Record<string, unknown>);
   }
 
   configureBrowser(input: ConfigureBrowserInput): Promise<BrowserSnapshotResult> {
@@ -366,6 +400,7 @@ export class AgentDeskClient {
 
   inspectWindow(params: {
     sessionId?: string;
+    namespace?: string;
     pid: number;
     windowId: number;
     app?: string;
@@ -381,7 +416,11 @@ export class AgentDeskClient {
     structured: Record<string, unknown> | null;
     snapshot: SnapshotFrame | null;
   }> {
-    return this.call('desktop.inspect', params);
+    const ns = params.namespace ?? this.defaultNamespace;
+    return this.call('desktop.inspect', {
+      ...params,
+      ...(ns ? { namespace: ns } : {}),
+    });
   }
 
   desktopAct(input: DesktopActInput): Promise<{
@@ -417,6 +456,7 @@ export class AgentDeskClient {
     onEvent: (event: string, data: unknown) => void,
     options: {
       metaOnly?: boolean;
+      namespace?: string;
       signal?: AbortSignal;
       onError?: (err: unknown) => void;
     } = {},
@@ -425,8 +465,12 @@ export class AgentDeskClient {
     const onExternalAbort = () => controller.abort();
     options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-    const qs = options.metaOnly ? '?metaOnly=1' : '';
-    const streamUrl = `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream${qs}`;
+    const qs = new URLSearchParams();
+    if (options.metaOnly) qs.set('metaOnly', '1');
+    const ns = options.namespace ?? this.defaultNamespace;
+    if (ns) qs.set('namespace', ns);
+    const q = qs.toString();
+    const streamUrl = `${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/stream${q ? `?${q}` : ''}`;
 
     void (async () => {
       try {
@@ -495,5 +539,6 @@ export type {
   DesktopRunStepsInput,
   DevicePreset,
   InspectLayoutInput,
+  SaveCredentialInput,
   StartBrowserSessionInput,
 };

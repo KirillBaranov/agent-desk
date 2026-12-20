@@ -6,6 +6,7 @@ export interface AgentDeskConfig {
   dataDir: string;
   profilesDir: string;
   downloadsDir: string;
+  tracesDir: string;
   policiesPath: string;
   credentialsPath: string;
   pidPath: string;
@@ -43,6 +44,7 @@ export function loadConfig(): AgentDeskConfig {
     dataDir,
     profilesDir: join(dataDir, 'profiles'),
     downloadsDir: join(dataDir, 'downloads'),
+    tracesDir: join(dataDir, 'traces'),
     policiesPath: join(dataDir, 'policies.json'),
     credentialsPath: join(dataDir, 'credentials.json'),
     pidPath: join(dataDir, 'daemon.pid'),

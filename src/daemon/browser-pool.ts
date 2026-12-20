@@ -16,7 +16,21 @@ import type {
   NetworkErrorEntry,
   SessionInfo,
   SnapshotFrame,
+  StreamMode,
 } from '../shared/types.js';
+
+export interface BinaryFramePacket {
+  width: number;
+  height: number;
+  ts: number;
+  mimeType: 'image/jpeg';
+  bytes: Buffer;
+}
+
+interface BinaryViewerHandle {
+  mode: StreamMode;
+  send: (pkt: BinaryFramePacket) => void;
+}
 import type { KeychainVault } from './keychain-vault.js';
 import type { PolicyStore } from './policy-store.js';
 import type { SessionManager } from './session-manager.js';
@@ -114,15 +128,22 @@ interface BrowserSessionState {
   refreshTimer?: NodeJS.Timeout;
   refreshing: boolean;
   cdpSession?: CDPSession;
-  screencastRefCount: number;
+  previewViewers: number;
+  interactiveViewers: number;
+  streamMode: StreamMode | null;
+  binaryListeners: Set<BinaryViewerHandle>;
   screencastFallbackTimer?: NodeJS.Timeout;
   lastFrameEmitTs: number;
+  lastBinaryEmitTs: number;
+  lastPreviewSnapshotTs: number;
+  tracingActive: boolean;
   liveWindow?: LiveWindowHandle;
 }
 
 export interface BrowserPoolOptions {
   profilesDir: string;
   downloadsDir?: string;
+  tracesDir?: string;
   sessions: SessionManager;
   policies: PolicyStore;
   vault: KeychainVault;
@@ -134,6 +155,7 @@ export interface StartBrowserSessionInput {
   profile?: string;
   label?: string;
   clientName?: string;
+  namespace?: string;
   preset?: DevicePreset;
   viewport?: { width: number; height: number };
   locale?: string;
@@ -251,6 +273,7 @@ async function fileExists(path: string): Promise<boolean> {
 export class BrowserPool {
   private readonly profilesDir: string;
   private readonly downloadsDir: string;
+  private readonly tracesDir: string;
   private readonly sessions: SessionManager;
   private readonly policies: PolicyStore;
   private readonly vault: KeychainVault;
@@ -263,6 +286,7 @@ export class BrowserPool {
   constructor(options: BrowserPoolOptions) {
     this.profilesDir = options.profilesDir;
     this.downloadsDir = options.downloadsDir ?? join(options.profilesDir, '..', 'downloads');
+    this.tracesDir = options.tracesDir ?? join(options.profilesDir, '..', 'traces');
     this.sessions = options.sessions;
     this.policies = options.policies;
     this.vault = options.vault;
@@ -404,7 +428,11 @@ export class BrowserPool {
     this.launching = chromium
       .launch({
         headless: true,
-        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+        args: [
+          '--no-sandbox',
+          '--disable-dev-shm-usage',
+          '--force-device-scale-factor=2',
+        ],
       })
       .then((b) => {
         this.browser = b;
@@ -506,6 +534,7 @@ export class BrowserPool {
       kind: 'browser',
       label: input.label,
       clientName: input.clientName,
+      namespace: input.namespace,
       profile,
       currentUrl: input.url || 'about:blank',
     });
@@ -539,8 +568,14 @@ export class BrowserPool {
       downloads: [],
       refTargets: new Map(),
       refreshing: false,
-      screencastRefCount: 0,
+      previewViewers: 0,
+      interactiveViewers: 0,
+      streamMode: null,
+      binaryListeners: new Set(),
       lastFrameEmitTs: 0,
+      lastBinaryEmitTs: 0,
+      lastPreviewSnapshotTs: 0,
+      tracingActive: false,
     };
     this.states.set(session.id, state);
     this.attachPageListeners(state, page);
@@ -751,29 +786,33 @@ export class BrowserPool {
               '[contenteditable="true"]',
             ].join(',');
 
-            const clearOldRefs = (root: Document | ShadowRoot) => {
+            const clearStack: Array<Document | ShadowRoot> = [document];
+            while (clearStack.length > 0) {
+              const root = clearStack.pop()!;
               for (const old of root.querySelectorAll('[data-agent-desk-ref]')) {
                 old.removeAttribute('data-agent-desk-ref');
               }
               for (const el of root.querySelectorAll('*')) {
-                if (el.shadowRoot) clearOldRefs(el.shadowRoot);
+                if (el.shadowRoot) clearStack.push(el.shadowRoot);
               }
-            };
-            clearOldRefs(document);
+            }
 
             const candidates: Array<{ el: HTMLElement; inShadow: boolean }> = [];
-            const walk = (root: Document | ShadowRoot, inShadow: boolean) => {
-              const all = root.querySelectorAll('*');
+            const walkStack: Array<{ root: Document | ShadowRoot; inShadow: boolean }> = [
+              { root: document, inShadow: false },
+            ];
+            while (walkStack.length > 0) {
+              const current = walkStack.pop()!;
+              const all = current.root.querySelectorAll('*');
               for (const node of all) {
                 if (node instanceof HTMLElement && node.matches(matchSelector)) {
-                  candidates.push({ el: node, inShadow });
+                  candidates.push({ el: node, inShadow: current.inShadow });
                 }
                 if (node.shadowRoot) {
-                  walk(node.shadowRoot, true);
+                  walkStack.push({ root: node.shadowRoot, inShadow: true });
                 }
               }
-            };
-            walk(document, false);
+            }
 
             const results: Array<{
               ref: string;
@@ -1513,6 +1552,7 @@ export class BrowserPool {
       clearInterval(state.screencastFallbackTimer);
       state.screencastFallbackTimer = undefined;
     }
+    state.streamMode = null;
     const cdp = state.cdpSession;
     state.cdpSession = undefined;
     if (cdp) {
@@ -1521,90 +1561,272 @@ export class BrowserPool {
     }
   }
 
+  private getDesiredStreamMode(state: BrowserSessionState): StreamMode | null {
+    if (state.interactiveViewers > 0) return 'interactive';
+    if (state.previewViewers > 0) return 'preview';
+    return null;
+  }
+
   /**
-   * Starts a ref-counted CDP screencast (~12-15 FPS on page changes) for live
-   * SSE viewers in Antigravity / KB Labs Agents. Falls back cleanly to a fast
-   * screenshot loop if CDP screencast is unavailable.
+   * Synchronizes CDP Page.startScreencast with active viewers:
+   * - `interactive`: up to 60 FPS native 2× Retina binary JPEG (quality 82)
+   * - `preview`:     ~5 FPS throttled snapshots (quality 88)
+   * Uses --force-device-scale-factor=2 so CDP outputs crisp 2× frames directly.
    */
-  async startScreencast(sessionId: string): Promise<void> {
-    const state = this.states.get(sessionId);
-    if (!state) return;
-    state.screencastRefCount += 1;
-    if (state.cdpSession || state.screencastFallbackTimer || state.liveWindow) return;
+  private async syncScreencastMode(state: BrowserSessionState): Promise<void> {
+    if (state.liveWindow || state.page.isClosed()) {
+      await this.stopCdpSession(state);
+      return;
+    }
+    const desired = this.getDesiredStreamMode(state);
+    if (!desired) {
+      await this.stopCdpSession(state);
+      return;
+    }
+    if (state.cdpSession && state.streamMode === desired) return;
+
+    await this.stopCdpSession(state);
+    state.streamMode = desired;
+    const quality = desired === 'interactive' ? 82 : 88;
 
     try {
       this.syncActivePage(state);
       const cdp = await state.context.newCDPSession(state.page);
       state.cdpSession = cdp;
-      let pendingRepaint = false;
-      const triggerRetinaFrame = (): void => {
-        if (state.cdpSession !== cdp || state.liveWindow || state.page.isClosed()) return;
-        if (state.refreshing) {
-          pendingRepaint = true;
-          return;
-        }
-        const now = Date.now();
-        if (now - state.lastFrameEmitTs < 90) {
-          pendingRepaint = true;
-          return;
-        }
-        pendingRepaint = false;
-        state.refreshing = true;
-        void this.captureFrame(state)
-          .then((frame) => {
-            if (frame && state.cdpSession === cdp) {
-              state.lastFrameEmitTs = frame.ts;
-              this.sessions.setSnapshot(state.id, frame);
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            state.refreshing = false;
-            if (pendingRepaint && state.cdpSession === cdp && !state.liveWindow && !state.page.isClosed()) {
-              pendingRepaint = false;
-              setTimeout(triggerRetinaFrame, 90).unref?.();
-            }
-          });
-      };
-      cdp.on('Page.screencastFrame', (payload: { sessionId: number }) => {
+
+      cdp.on('Page.screencastFrame', (payload: { data: string; sessionId: number }) => {
         void cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {});
-        triggerRetinaFrame();
+        if (state.cdpSession !== cdp || state.liveWindow || state.page.isClosed()) return;
+        const now = Date.now();
+        const wantInteractive = state.interactiveViewers > 0;
+        const emitBinary = wantInteractive
+          ? now - state.lastBinaryEmitTs >= 14
+          : now - state.lastBinaryEmitTs >= 180;
+        const emitPreview = now - state.lastPreviewSnapshotTs >= 200;
+
+        if (!emitBinary && !emitPreview) return;
+
+        const w = state.viewport.width;
+        const h = state.viewport.height;
+
+        if (emitBinary && state.binaryListeners.size > 0) {
+          state.lastBinaryEmitTs = now;
+          const bytes = Buffer.from(payload.data, 'base64');
+          const pkt: BinaryFramePacket = { width: w, height: h, ts: now, mimeType: 'image/jpeg', bytes };
+          for (const listener of state.binaryListeners) {
+            if (listener.mode === 'interactive' || emitPreview) {
+              try {
+                listener.send(pkt);
+              } catch {
+                // Ignore broken viewer socket.
+              }
+            }
+          }
+        }
+
+        if (emitPreview) {
+          state.lastPreviewSnapshotTs = now;
+          state.lastFrameEmitTs = now;
+          this.sessions.setSnapshot(state.id, {
+            ts: now,
+            mimeType: 'image/jpeg',
+            dataBase64: payload.data,
+            width: w,
+            height: h,
+            marker: state.lastMarker,
+          });
+        }
       });
+
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
-        quality: 10,
-        maxWidth: 64,
-        maxHeight: 64,
+        quality,
+        maxWidth: 2048,
+        maxHeight: 2048,
         everyNthFrame: 1,
       });
     } catch {
       await this.stopCdpSession(state);
+      const interval = desired === 'interactive' ? 60 : 300;
       state.screencastFallbackTimer = setInterval(() => {
         if (state.refreshing || state.liveWindow || state.page.isClosed()) return;
         state.refreshing = true;
         void this.captureFrame(state)
           .then((frame) => {
-            if (frame) {
-              state.lastFrameEmitTs = frame.ts;
-              this.sessions.setSnapshot(state.id, frame);
+            if (!frame) return;
+            state.lastFrameEmitTs = frame.ts;
+            this.sessions.setSnapshot(state.id, frame);
+            if (state.binaryListeners.size > 0) {
+              const bytes = Buffer.from(frame.dataBase64, 'base64');
+              const pkt: BinaryFramePacket = {
+                width: frame.width,
+                height: frame.height,
+                ts: frame.ts,
+                mimeType: 'image/jpeg',
+                bytes,
+              };
+              for (const listener of state.binaryListeners) {
+                try {
+                  listener.send(pkt);
+                } catch {
+                  // Ignore.
+                }
+              }
             }
           })
           .catch(() => {})
           .finally(() => {
             state.refreshing = false;
           });
-      }, 300);
+      }, interval);
       state.screencastFallbackTimer.unref?.();
     }
   }
 
-  async stopScreencast(sessionId: string): Promise<void> {
+  async startScreencast(sessionId: string, mode: StreamMode = 'preview'): Promise<void> {
     const state = this.states.get(sessionId);
     if (!state) return;
-    state.screencastRefCount = Math.max(0, state.screencastRefCount - 1);
-    if (state.screencastRefCount === 0) {
-      await this.stopCdpSession(state);
+    if (mode === 'interactive') state.interactiveViewers += 1;
+    else state.previewViewers += 1;
+    await this.syncScreencastMode(state);
+  }
+
+  async stopScreencast(sessionId: string, mode: StreamMode = 'preview'): Promise<void> {
+    const state = this.states.get(sessionId);
+    if (!state) return;
+    if (mode === 'interactive') {
+      state.interactiveViewers = Math.max(0, state.interactiveViewers - 1);
+    } else {
+      state.previewViewers = Math.max(0, state.previewViewers - 1);
     }
+    await this.syncScreencastMode(state);
+  }
+
+  attachBinaryViewer(
+    sessionId: string,
+    initialMode: StreamMode,
+    send: (pkt: BinaryFramePacket) => void,
+  ): { setMode(next: StreamMode): void; detach(): void } {
+    const state = this.states.get(sessionId);
+    if (!state) {
+      return { setMode() {}, detach() {} };
+    }
+    const handle: BinaryViewerHandle = { mode: initialMode, send };
+    state.binaryListeners.add(handle);
+    if (initialMode === 'interactive') state.interactiveViewers += 1;
+    else state.previewViewers += 1;
+    void this.syncScreencastMode(state);
+
+    let detached = false;
+    return {
+      setMode: (next) => {
+        if (detached || handle.mode === next) return;
+        if (handle.mode === 'interactive') {
+          state.interactiveViewers = Math.max(0, state.interactiveViewers - 1);
+        } else {
+          state.previewViewers = Math.max(0, state.previewViewers - 1);
+        }
+        handle.mode = next;
+        if (next === 'interactive') state.interactiveViewers += 1;
+        else state.previewViewers += 1;
+        void this.syncScreencastMode(state);
+      },
+      detach: () => {
+        if (detached) return;
+        detached = true;
+        state.binaryListeners.delete(handle);
+        if (handle.mode === 'interactive') {
+          state.interactiveViewers = Math.max(0, state.interactiveViewers - 1);
+        } else {
+          state.previewViewers = Math.max(0, state.previewViewers - 1);
+        }
+        void this.syncScreencastMode(state);
+      },
+    };
+  }
+
+  /**
+   * Zero-sleep low-latency input path for live 60 FPS WebSocket sessions.
+   * CDP screencast delivers the visual update automatically (~8–16 ms).
+   */
+  async fastInput(sessionId: string, event: InteractiveInputEvent): Promise<void> {
+    const state = this.getState(sessionId);
+    this.syncActivePage(state);
+    if (state.page.isClosed()) return;
+
+    if (event.type === 'mousemove') {
+      await state.page.mouse.move(event.x, event.y);
+      return;
+    }
+    if (event.type === 'mousedown') {
+      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
+      await state.page.mouse.move(event.x, event.y);
+      await state.page.mouse.down({ button: event.button ?? 'left' });
+    } else if (event.type === 'mouseup') {
+      await state.page.mouse.move(event.x, event.y);
+      await state.page.mouse.up({ button: event.button ?? 'left' });
+    } else if (event.type === 'click') {
+      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
+      await state.page.mouse.click(event.x, event.y, {
+        button: event.button ?? 'left',
+        clickCount: event.clickCount ?? 1,
+      });
+    } else if (event.type === 'insertText' || event.type === 'type') {
+      await state.page.keyboard.insertText(event.text);
+    } else if (event.type === 'key') {
+      await state.page.keyboard.press(event.key);
+    } else if (event.type === 'wheel') {
+      await state.page.mouse.wheel(event.deltaX, event.deltaY);
+    }
+
+    const currentInfo = this.sessions.get(sessionId);
+    this.sessions.update(sessionId, {
+      currentUrl: state.page.url(),
+      humanActionsCount: (currentInfo?.humanActionsCount ?? 0) + 1,
+      lastHumanActionTs: Date.now(),
+    });
+  }
+
+  async startTrace(
+    sessionId: string,
+    options: { screenshots?: boolean; snapshots?: boolean } = {},
+  ): Promise<{ ok: true; sessionId: string }> {
+    const state = this.getState(sessionId);
+    if (state.tracingActive) {
+      return { ok: true, sessionId };
+    }
+    await state.context.tracing.start({
+      screenshots: options.screenshots ?? true,
+      snapshots: options.snapshots ?? true,
+    });
+    state.tracingActive = true;
+    this.sessions.recordAction(sessionId, {
+      tool: 'browser:trace_start',
+      summary: 'Started Playwright trace recording',
+      delivery: 'headless',
+      ok: true,
+    });
+    return { ok: true, sessionId };
+  }
+
+  async stopTrace(sessionId: string): Promise<{ ok: true; path: string; sizeBytes: number }> {
+    const state = this.getState(sessionId);
+    if (!state.tracingActive) {
+      throw new Error(`No active trace recording for session ${sessionId}`);
+    }
+    await mkdir(this.tracesDir, { recursive: true, mode: 0o700 });
+    const outPath = join(this.tracesDir, `${sessionId}-${Date.now()}.zip`);
+    await state.context.tracing.stop({ path: outPath });
+    state.tracingActive = false;
+    await chmod(outPath, 0o600).catch(() => {});
+    const st = await stat(outPath).catch(() => null);
+    this.sessions.recordAction(sessionId, {
+      tool: 'browser:trace_stop',
+      summary: `Saved Playwright trace (${st?.size ?? 0} bytes)`,
+      delivery: 'headless',
+      ok: true,
+    });
+    return { ok: true, path: outPath, sizeBytes: st?.size ?? 0 };
   }
 
   /**
@@ -1619,7 +1841,17 @@ export class BrowserPool {
     const state = this.getState(sessionId);
     this.syncActivePage(state);
 
-    if (event.type === 'click') {
+    if (event.type === 'mousemove') {
+      await state.page.mouse.move(event.x, event.y);
+      return { ok: true, url: state.page.url(), snapshot: this.sessions.getSnapshot(sessionId) };
+    } else if (event.type === 'mousedown') {
+      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
+      await state.page.mouse.move(event.x, event.y);
+      await state.page.mouse.down({ button: event.button ?? 'left' });
+    } else if (event.type === 'mouseup') {
+      await state.page.mouse.move(event.x, event.y);
+      await state.page.mouse.up({ button: event.button ?? 'left' });
+    } else if (event.type === 'click') {
       state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
       await state.page.mouse.click(event.x, event.y, {
         button: event.button ?? 'left',
@@ -1826,12 +2058,8 @@ export class BrowserPool {
       this.sessions.setSnapshot(sessionId, frame);
     }
 
-    if (state.screencastRefCount > 0) {
-      const refs = state.screencastRefCount;
-      state.screencastRefCount = 0;
-      for (let i = 0; i < refs; i += 1) {
-        await this.startScreencast(sessionId);
-      }
+    if (state.previewViewers > 0 || state.interactiveViewers > 0) {
+      await this.syncScreencastMode(state);
     }
 
     return { ok: true, url: newPage.url() };
