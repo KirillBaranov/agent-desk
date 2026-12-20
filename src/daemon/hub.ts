@@ -540,6 +540,17 @@ export class AgentDeskHub {
           false,
         );
 
+      case 'browser.clipboardCopy':
+        return this.browser.clipboardCopy(String(params.sessionId), {
+          cut: Boolean(params.cut),
+        });
+
+      case 'browser.clipboardPaste':
+        return this.browser.clipboardPaste(
+          String(params.sessionId),
+          String(params.text ?? ''),
+        );
+
       case 'browser.startTrace':
         return this.browser.startTrace(String(params.sessionId), {
           screenshots: typeof params.screenshots === 'boolean' ? params.screenshots : undefined,

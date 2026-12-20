@@ -3,6 +3,10 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  classifyKeyboardShortcut,
+  writeTextToSystemClipboard,
+} from '../sdk/viewport.js';
 import type {
   ActionLogEntry,
   ApprovalDecision,
@@ -57,7 +61,18 @@ let menuOpen = false;
 let activeSheet: 'activity' | 'vault' | null = null;
 let pendingTextBuffer = '';
 let pendingTextTimer: number | null = null;
+let lastPasteEventTs = 0;
+let pasteFallbackTimer: number | null = null;
 let lastWheelTs = 0;
+let wheelAccX = 0;
+let wheelAccY = 0;
+let wheelLastCoords: { x: number; y: number } | null = null;
+let wheelRafId: number | null = null;
+let pendingMoveCoords: { x: number; y: number } | null = null;
+let moveRafId: number | null = null;
+let refreshDebounceTimer: number | null = null;
+let refreshInFlight = false;
+let refreshQueued = false;
 let toastTimer: number | null = null;
 let lastPinnedText: string | null = null;
 let lastPinnedLabel: string | null = null;
@@ -66,45 +81,183 @@ let liveWsReady = false;
 let liveWsSessionId: string | null = null;
 let liveWsMode: 'preview' | 'interactive' = 'preview';
 let liveWsIdleTimer: number | null = null;
-let liveBlobUrl: string | null = null;
-let liveImgDecoding = false;
-let livePendingBlob: Blob | null = null;
-let lastMoveTs = 0;
+let liveCanvasActive = false;
+let liveFrameWidth = 1280;
+let liveFrameHeight = 800;
+let liveDecoding = false;
+let livePendingFrame: { blob: Blob; w: number; h: number } | null = null;
+let liveReadyBitmap: { bitmap: ImageBitmap; w: number; h: number } | null = null;
+let livePaintRafId: number | null = null;
+let lastCanvasBgKey = '';
+let lastCanvasDrawRect: { ox: number; oy: number; drawW: number; drawH: number; cssW: number; cssH: number } | null = null;
 
-function flushLiveBlob(blob: Blob): void {
-  if (liveImgDecoding) {
-    livePendingBlob = blob;
+function resetLiveCanvasState(): void {
+  liveCanvasActive = false;
+  livePendingFrame = null;
+  lastCanvasBgKey = '';
+  lastCanvasDrawRect = null;
+  if (liveReadyBitmap) {
+    liveReadyBitmap.bitmap.close();
+    liveReadyBitmap = null;
+  }
+  if (livePaintRafId !== null) {
+    window.cancelAnimationFrame(livePaintRafId);
+    livePaintRafId = null;
+  }
+  const canvas = document.getElementById('snapshot-canvas') as HTMLCanvasElement | null;
+  if (canvas) canvas.classList.add('hidden');
+}
+
+function paintReadyBitmap(): void {
+  livePaintRafId = null;
+  const entry = liveReadyBitmap;
+  liveReadyBitmap = null;
+  if (!entry) return;
+  const { bitmap, w, h } = entry;
+
+  if (!liveWsReady) {
+    bitmap.close();
     return;
   }
-  liveImgDecoding = true;
-  const nextUrl = URL.createObjectURL(blob);
-  const img = el<HTMLImageElement>('snapshot-img');
-  img.src = nextUrl;
-  img.classList.remove('hidden');
-  el<HTMLElement>('no-snapshot').classList.add('hidden');
-  const finish = () => {
-    if (liveBlobUrl && liveBlobUrl !== nextUrl) {
-      URL.revokeObjectURL(liveBlobUrl);
-    }
-    liveBlobUrl = nextUrl;
-    liveImgDecoding = false;
-    if (livePendingBlob) {
-      const latest = livePendingBlob;
-      livePendingBlob = null;
-      flushLiveBlob(latest);
-    }
-  };
-  if (typeof img.decode === 'function') {
-    img.decode().then(finish, finish);
-  } else {
-    finish();
+
+  const canvas = document.getElementById('snapshot-canvas') as HTMLCanvasElement | null;
+  const ctx = canvas?.getContext('2d', { alpha: false });
+  if (!canvas || !ctx) {
+    bitmap.close();
+    return;
   }
+
+  const wasHidden = canvas.classList.contains('hidden');
+  if (wasHidden) {
+    canvas.classList.remove('hidden');
+  }
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const rect = canvas.getBoundingClientRect();
+  let targetW: number;
+  let targetH: number;
+  let cssW: number;
+  let cssH: number;
+
+  if (fitMode && rect.width > 0 && rect.height > 0) {
+    cssW = Math.max(1, Math.round(rect.width));
+    cssH = Math.max(1, Math.round(rect.height));
+    targetW = Math.round(cssW * dpr);
+    targetH = Math.round(cssH * dpr);
+  } else {
+    targetW = Math.max(1, bitmap.width);
+    targetH = Math.max(1, bitmap.height);
+    cssW = Math.max(1, rect.width || w);
+    cssH = Math.max(1, rect.height || h);
+  }
+
+  const sizeChanged = canvas.width !== targetW || canvas.height !== targetH;
+  if (sizeChanged) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+    lastCanvasBgKey = '';
+  }
+
+  const srcRatio = bitmap.width / Math.max(1, bitmap.height);
+  const dstRatio = targetW / Math.max(1, targetH);
+  let drawW = targetW;
+  let drawH = targetH;
+  let ox = 0;
+  let oy = 0;
+
+  if (fitMode) {
+    // Match object-fit: cover; object-position: top left
+    if (srcRatio > dstRatio) {
+      drawW = targetH * srcRatio;
+    } else {
+      drawH = targetW / srcRatio;
+    }
+    ctx.drawImage(bitmap, 0, 0, drawW, drawH);
+    lastCanvasDrawRect = {
+      ox: 0,
+      oy: 0,
+      drawW: cssW * (drawW / targetW),
+      drawH: cssH * (drawH / targetH),
+      cssW,
+      cssH,
+    };
+  } else {
+    if (srcRatio > dstRatio) {
+      drawH = targetW / srcRatio;
+      oy = (targetH - drawH) / 2;
+    } else {
+      drawW = targetH * srcRatio;
+      ox = (targetW - drawW) / 2;
+    }
+    const letterboxed = ox > 0.5 || oy > 0.5;
+    if (letterboxed) {
+      const bgKey = `${targetW}x${targetH}:${Math.round(ox)}:${Math.round(oy)}:${Math.round(drawW)}:${Math.round(drawH)}`;
+      if (bgKey !== lastCanvasBgKey) {
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, targetW, targetH);
+        lastCanvasBgKey = bgKey;
+      }
+    }
+    ctx.drawImage(bitmap, ox, oy, drawW, drawH);
+    lastCanvasDrawRect = {
+      ox: cssW * (ox / targetW),
+      oy: cssH * (oy / targetH),
+      drawW: cssW * (drawW / targetW),
+      drawH: cssH * (drawH / targetH),
+      cssW,
+      cssH,
+    };
+  }
+
+  bitmap.close();
+  liveFrameWidth = w;
+  liveFrameHeight = h;
+
+  if (!liveCanvasActive) {
+    liveCanvasActive = true;
+    el<HTMLImageElement>('snapshot-img').classList.add('hidden');
+    el<HTMLElement>('no-snapshot').classList.add('hidden');
+  }
+}
+
+function queueLiveCanvasFrame(blob: Blob, w: number, h: number): void {
+  if (typeof createImageBitmap !== 'function') return;
+  if (liveDecoding) {
+    livePendingFrame = { blob, w, h };
+    return;
+  }
+  liveDecoding = true;
+  createImageBitmap(blob)
+    .then((bitmap) => {
+      if (!liveWsReady) {
+        bitmap.close();
+        return;
+      }
+      if (liveReadyBitmap) {
+        liveReadyBitmap.bitmap.close();
+      }
+      liveReadyBitmap = { bitmap, w, h };
+      if (livePaintRafId === null) {
+        livePaintRafId = window.requestAnimationFrame(paintReadyBitmap);
+      }
+    })
+    .catch(() => {
+      // Ignore corrupt/truncated transient frame.
+    })
+    .finally(() => {
+      liveDecoding = false;
+      if (livePendingFrame) {
+        const latest = livePendingFrame;
+        livePendingFrame = null;
+        queueLiveCanvasFrame(latest.blob, latest.w, latest.h);
+      }
+    });
 }
 
 function setLiveWsMode(next: 'preview' | 'interactive'): void {
   if (next === 'interactive') {
     if (liveWsIdleTimer !== null) window.clearTimeout(liveWsIdleTimer);
-    liveWsIdleTimer = window.setTimeout(() => setLiveWsMode('preview'), 3000);
+    liveWsIdleTimer = window.setTimeout(() => setLiveWsMode('preview'), 5000);
   } else if (liveWsIdleTimer !== null) {
     window.clearTimeout(liveWsIdleTimer);
     liveWsIdleTimer = null;
@@ -122,6 +275,7 @@ function connectLiveWs(sessionId: string | null): void {
   liveWs?.close();
   liveWs = null;
   liveWsReady = false;
+  resetLiveCanvasState();
   liveWsSessionId = sessionId;
   liveWsMode = 'preview';
 
@@ -135,19 +289,43 @@ function connectLiveWs(sessionId: string | null): void {
   liveWs = sock;
 
   sock.onopen = () => {
+    if (liveWs !== sock) return;
     liveWsReady = true;
   };
   sock.onmessage = (ev) => {
+    if (liveWs !== sock) return;
+    if (typeof ev.data === 'string') {
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string; text?: string; cut?: boolean };
+        if (msg.type === 'clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
+          const clipText = msg.text;
+          const isCut = Boolean(msg.cut);
+          void writeTextToSystemClipboard(clipText).then(() => {
+            showToast(isCut ? 'Cut to clipboard' : 'Copied to clipboard', 1200);
+          });
+        }
+      } catch {
+        // Ignore malformed control frame.
+      }
+      return;
+    }
     if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
+      const view = new DataView(ev.data);
+      const w = view.getUint16(0, false) || liveFrameWidth;
+      const h = view.getUint16(2, false) || liveFrameHeight;
       const blob = new Blob([ev.data.slice(8)], { type: 'image/jpeg' });
-      flushLiveBlob(blob);
+      queueLiveCanvasFrame(blob, w, h);
     }
   };
   sock.onclose = () => {
+    if (liveWs !== sock) return;
     liveWsReady = false;
+    resetLiveCanvasState();
   };
   sock.onerror = () => {
+    if (liveWs !== sock) return;
     liveWsReady = false;
+    resetLiveCanvasState();
   };
 }
 
@@ -527,31 +705,48 @@ function showRipple(clientX: number, clientY: number): void {
   ripple.classList.remove('hidden');
 }
 
-function mapImageClickToViewport(
-  img: HTMLImageElement,
+function mapSurfaceCoords(
+  surface: HTMLElement,
   ev: MouseEvent,
   viewportW: number,
   viewportH: number,
 ): { x: number; y: number } | null {
-  const rect = img.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0 || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
-    return null;
-  }
-  const imgRatio = img.naturalWidth / img.naturalHeight;
-  const boxRatio = rect.width / rect.height;
+  const rect = surface.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+
   let drawW = rect.width;
   let drawH = rect.height;
   let offsetX = 0;
   let offsetY = 0;
-  if (imgRatio > boxRatio) {
-    drawH = rect.width / imgRatio;
-    offsetY = (rect.height - drawH) / 2;
+
+  if (surface instanceof HTMLCanvasElement && lastCanvasDrawRect) {
+    drawW = lastCanvasDrawRect.drawW;
+    drawH = lastCanvasDrawRect.drawH;
+    offsetX = lastCanvasDrawRect.ox;
+    offsetY = lastCanvasDrawRect.oy;
   } else {
-    drawW = rect.height * imgRatio;
-    offsetX = (rect.width - drawW) / 2;
+    const natW = surface instanceof HTMLImageElement ? surface.naturalWidth || viewportW : viewportW;
+    const natH = surface instanceof HTMLImageElement ? surface.naturalHeight || viewportH : viewportH;
+    if (natW <= 0 || natH <= 0) return null;
+    const srcRatio = natW / natH;
+    const boxRatio = rect.width / rect.height;
+    if (fitMode) {
+      if (srcRatio > boxRatio) {
+        drawW = rect.height * srcRatio;
+      } else {
+        drawH = rect.width / srcRatio;
+      }
+    } else if (srcRatio > boxRatio) {
+      drawH = rect.width / srcRatio;
+      offsetY = (rect.height - drawH) / 2;
+    } else {
+      drawW = rect.height * srcRatio;
+      offsetX = (rect.width - drawW) / 2;
+    }
   }
-  const relX = (ev.clientX - rect.left - offsetX) / drawW;
-  const relY = (ev.clientY - rect.top - offsetY) / drawH;
+
+  const relX = (ev.clientX - rect.left - offsetX) / Math.max(1, drawW);
+  const relY = (ev.clientY - rect.top - offsetY) / Math.max(1, drawH);
   if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return null;
   return {
     x: Math.round(relX * viewportW),
@@ -581,20 +776,29 @@ function queueInsertText(text: string): void {
   pendingTextTimer = window.setTimeout(() => void flushTextBuffer(), 45);
 }
 
-function mapKeyToPlaywright(ev: KeyboardEvent): string | null {
-  if (ev.metaKey || ev.ctrlKey) {
-    const k = ev.key.toLowerCase();
-    if (k === 'a' || k === 'c' || k === 'x' || k === 'z') {
-      return `${ev.metaKey ? 'Meta' : 'Control'}+${k}`;
-    }
-    return null;
+async function triggerClipboardCopy(sessionId: string, cut: boolean): Promise<void> {
+  await flushTextBuffer();
+  if (mode === 'web' && liveWs && liveWsReady && liveWs.readyState === WebSocket.OPEN) {
+    setLiveWsMode('interactive');
+    liveWs.send(JSON.stringify({ type: 'clipboard_copy', cut }));
+    return;
   }
-  const special = new Set([
-    'Enter', 'Tab', 'Backspace', 'Delete', 'Escape',
-    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
-    'Home', 'End', 'PageUp', 'PageDown',
-  ]);
-  return special.has(ev.key) ? ev.key : null;
+  if (mode === 'web') {
+    const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/clipboard/copy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cut }),
+    });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as { text?: string };
+    if (data.text) {
+      await writeTextToSystemClipboard(data.text);
+      showToast(cut ? 'Cut to clipboard' : 'Copied to clipboard', 1200);
+    }
+    return;
+  }
+  // MCP fallback: trigger Copy/Cut shortcut directly inside headless page.
+  await callInteractiveInput(sessionId, { type: 'key', key: cut ? 'Meta+x' : 'Meta+c' });
 }
 
 function showPinnedBar(audit: LayoutAuditResult): void {
@@ -630,6 +834,7 @@ function showPinnedBar(audit: LayoutAuditResult): void {
 }
 
 function renderSnapshot(frame: SnapshotFrame | null): void {
+  if (liveCanvasActive && liveWsReady) return;
   const img = el<HTMLImageElement>('snapshot-img');
   const noSnap = el<HTMLElement>('no-snapshot');
   if (!frame) {
@@ -637,6 +842,7 @@ function renderSnapshot(frame: SnapshotFrame | null): void {
     noSnap.classList.remove('hidden');
     return;
   }
+  if (!frame.dataBase64) return;
   img.src = `data:${frame.mimeType};base64,${frame.dataBase64}`;
   img.classList.remove('hidden');
   noSnap.classList.add('hidden');
@@ -845,10 +1051,13 @@ function render(state: ObserverStatePayload): void {
 
     const vpEl = el<HTMLElement>('viewport');
     const snapImg = el<HTMLImageElement>('snapshot-img');
+    const snapCanvas = el<HTMLCanvasElement>('snapshot-canvas');
     vpEl.classList.toggle('fit-mode', isBrowser && fitMode);
-    snapImg.classList.toggle('fit-mode', isBrowser && fitMode);
-    snapImg.classList.toggle('pick-mode', isBrowser && pinMode);
-    snapImg.classList.toggle('interactive-mode', isBrowser && !pinMode);
+    for (const surface of [snapImg, snapCanvas]) {
+      surface.classList.toggle('fit-mode', isBrowser && fitMode);
+      surface.classList.toggle('pick-mode', isBrowser && pinMode);
+      surface.classList.toggle('interactive-mode', isBrowser && !pinMode);
+    }
 
     if (isBrowser && fitMode) {
       scheduleAutoFit();
@@ -921,7 +1130,9 @@ function render(state: ObserverStatePayload): void {
     originsEl.appendChild(btn);
   }
 
-  renderSnapshot(state.snapshot);
+  if (!(liveCanvasActive && liveWsReady)) {
+    renderSnapshot(state.snapshot);
+  }
   renderActions(state.actions);
 
   notifyParentHost('state', {
@@ -935,13 +1146,32 @@ function render(state: ObserverStatePayload): void {
 }
 
 async function refreshState(): Promise<void> {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return;
+  }
+  refreshInFlight = true;
   try {
     const state = await callObserverGetState(selectedSessionId);
     render(state);
   } catch (err) {
     el<HTMLElement>('status-dot').className = 'dot';
     if (err instanceof Error) showToast(err.message.slice(0, 48), 2500);
+  } finally {
+    refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      scheduleRefreshState();
+    }
   }
+}
+
+function scheduleRefreshState(): void {
+  if (refreshDebounceTimer !== null) return;
+  refreshDebounceTimer = window.setTimeout(() => {
+    refreshDebounceTimer = null;
+    void refreshState();
+  }, 180);
 }
 
 function wireControls(): void {
@@ -1084,44 +1314,95 @@ function wireControls(): void {
   viewportEl.addEventListener('keydown', (ev) => {
     const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
     if (!active || active.kind !== 'browser' || pinMode || active.liveWindowOpen) return;
-    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'v') return;
 
-    const mapped = mapKeyToPlaywright(ev);
-    if (mapped) {
+    const intent = classifyKeyboardShortcut(ev);
+    if (intent.kind === 'copy') {
+      ev.preventDefault();
+      void triggerClipboardCopy(active.id, intent.cut);
+      return;
+    }
+    if (intent.kind === 'paste') {
+      const armedAt = Date.now();
+      const targetSid = active.id;
+      if (pasteFallbackTimer !== null) window.clearTimeout(pasteFallbackTimer);
+      pasteFallbackTimer = window.setTimeout(() => {
+        pasteFallbackTimer = null;
+        if (lastPasteEventTs >= armedAt || !viewportFocused) return;
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+          void navigator.clipboard
+            .readText()
+            .then(async (text) => {
+              if (!text || lastPasteEventTs >= armedAt) return;
+              await flushTextBuffer();
+              const frame = await callInteractiveInput(targetSid, { type: 'insertText', text });
+              if (frame) renderSnapshot(frame);
+            })
+            .catch(() => {});
+        }
+      }, 40);
+      return;
+    }
+    if (intent.kind === 'key') {
       ev.preventDefault();
       void flushTextBuffer().then(async () => {
         if (!selectedSessionId) return;
-        const frame = await callInteractiveInput(selectedSessionId, { type: 'key', key: mapped });
+        const frame = await callInteractiveInput(selectedSessionId, { type: 'key', key: intent.key });
         if (frame) renderSnapshot(frame);
       });
       return;
     }
-    if (ev.key.length === 1 && !ev.metaKey && !ev.ctrlKey) {
+    if (intent.kind === 'text') {
       ev.preventDefault();
-      queueInsertText(ev.key);
+      queueInsertText(intent.text);
     }
   });
 
-  viewportEl.addEventListener('paste', (ev) => {
+  const handleViewportPaste = (ev: ClipboardEvent) => {
     const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
     if (!active || active.kind !== 'browser' || pinMode || active.liveWindowOpen) return;
+    if (ev.currentTarget === window) {
+      const focused = document.activeElement as HTMLElement | null;
+      if (!viewportFocused && focused !== viewportEl && !(focused && viewportEl.contains(focused))) {
+        return;
+      }
+      if (
+        focused &&
+        focused !== viewportEl &&
+        !viewportEl.contains(focused) &&
+        (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || focused.isContentEditable)
+      ) {
+        return;
+      }
+    }
     const text = ev.clipboardData?.getData('text/plain');
     if (text) {
       ev.preventDefault();
-      queueInsertText(text);
+      ev.stopPropagation();
+      lastPasteEventTs = Date.now();
+      if (pasteFallbackTimer !== null) {
+        window.clearTimeout(pasteFallbackTimer);
+        pasteFallbackTimer = null;
+      }
+      void flushTextBuffer().then(async () => {
+        const frame = await callInteractiveInput(active.id, { type: 'insertText', text });
+        if (frame) renderSnapshot(frame);
+      });
     }
+  };
+  viewportEl.addEventListener('paste', handleViewportPaste);
+  window.addEventListener('paste', handleViewportPaste);
+
+  const getFrameDims = () => ({
+    w: liveCanvasActive && liveFrameWidth > 0 ? liveFrameWidth : currentState?.snapshot?.width ?? liveFrameWidth,
+    h: liveCanvasActive && liveFrameHeight > 0 ? liveFrameHeight : currentState?.snapshot?.height ?? liveFrameHeight,
   });
 
-  const handleImageClick = async (ev: MouseEvent, clickCount: number) => {
+  const handleSurfaceClick = async (ev: MouseEvent, clickCount: number) => {
     const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
-    if (!active || active.kind !== 'browser' || !currentState?.snapshot) return;
-    const img = ev.currentTarget as HTMLImageElement;
-    const coords = mapImageClickToViewport(
-      img,
-      ev,
-      currentState.snapshot.width,
-      currentState.snapshot.height,
-    );
+    if (!active || active.kind !== 'browser') return;
+    if (!liveCanvasActive && !currentState?.snapshot) return;
+    const dims = getFrameDims();
+    const coords = mapSurfaceCoords(ev.currentTarget as HTMLElement, ev, dims.w, dims.h);
     if (!coords) return;
 
     showRipple(ev.clientX, ev.clientY);
@@ -1143,6 +1424,10 @@ function wireControls(): void {
     }
 
     if (active.liveWindowOpen) return;
+    // When live WS is open, mousedown/mouseup already dispatched this click.
+    if (mode === 'web' && liveWs && liveWsReady && liveWs.readyState === WebSocket.OPEN) {
+      return;
+    }
     viewportEl.focus({ preventScroll: true });
     const nextFrame = await callInteractiveInput(active.id, {
       type: 'click',
@@ -1153,44 +1438,134 @@ function wireControls(): void {
     if (nextFrame) renderSnapshot(nextFrame);
   };
 
-  el<HTMLImageElement>('snapshot-img').onmouseenter = () => {
-    if (mode === 'web' && liveWsReady && !pinMode) setLiveWsMode('interactive');
-  };
-  el<HTMLImageElement>('snapshot-img').onmousemove = (ev) => {
-    if (mode !== 'web' || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN || pinMode) return;
-    const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
-    if (!active || active.kind !== 'browser' || active.liveWindowOpen || !currentState?.snapshot) return;
-    const now = Date.now();
-    if (now - lastMoveTs < 30) return;
-    lastMoveTs = now;
-    setLiveWsMode('interactive');
-    const coords = mapImageClickToViewport(
-      ev.currentTarget as HTMLImageElement,
-      ev,
-      currentState.snapshot.width,
-      currentState.snapshot.height,
-    );
-    if (coords) liveWs.send(JSON.stringify({ type: 'mousemove', x: coords.x, y: coords.y }));
-  };
-  el<HTMLImageElement>('snapshot-img').onclick = (ev) => void handleImageClick(ev, 1);
-  el<HTMLImageElement>('snapshot-img').ondblclick = (ev) => void handleImageClick(ev, 2);
+  const wireSurfaceEvents = (surface: HTMLElement) => {
+    surface.addEventListener('mouseenter', () => {
+      if (mode === 'web' && liveWsReady && !pinMode) setLiveWsMode('interactive');
+    });
 
-  el<HTMLImageElement>('snapshot-img').onwheel = (ev) => {
-    const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
-    if (!active || active.kind !== 'browser' || pinMode || active.liveWindowOpen) return;
-    ev.preventDefault();
-    const now = Date.now();
-    const throttleMs = liveWsReady ? 24 : 80;
-    if (now - lastWheelTs < throttleMs) return;
-    lastWheelTs = now;
-    void callInteractiveInput(active.id, {
-      type: 'wheel',
-      deltaX: ev.deltaX,
-      deltaY: ev.deltaY,
-    }).then((frame) => {
-      if (frame) renderSnapshot(frame);
-    }).catch(() => {});
+    surface.addEventListener('mousemove', (ev) => {
+      if (mode !== 'web' || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN || pinMode) return;
+      const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
+      if (!active || active.kind !== 'browser' || active.liveWindowOpen) return;
+      if (!liveCanvasActive && !currentState?.snapshot) return;
+      setLiveWsMode('interactive');
+      const dims = getFrameDims();
+      const coords = mapSurfaceCoords(surface, ev, dims.w, dims.h);
+      if (!coords) return;
+      pendingMoveCoords = coords;
+      if (moveRafId === null) {
+        moveRafId = window.requestAnimationFrame(() => {
+          moveRafId = null;
+          const next = pendingMoveCoords;
+          pendingMoveCoords = null;
+          if (next && liveWs && liveWsReady && liveWs.readyState === WebSocket.OPEN) {
+            liveWs.send(JSON.stringify({ type: 'mousemove', x: next.x, y: next.y }));
+          }
+        });
+      }
+    });
+
+    surface.addEventListener('mousedown', (ev) => {
+      if (pinMode || mode !== 'web' || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN) return;
+      const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
+      if (!active || active.kind !== 'browser' || active.liveWindowOpen) return;
+      const dims = getFrameDims();
+      const coords = mapSurfaceCoords(surface, ev, dims.w, dims.h);
+      if (!coords) return;
+      setLiveWsMode('interactive');
+      viewportEl.focus({ preventScroll: true });
+      liveWs.send(
+        JSON.stringify({
+          type: 'mousedown',
+          x: coords.x,
+          y: coords.y,
+          button: ev.button === 2 ? 'right' : 'left',
+        }),
+      );
+    });
+
+    surface.addEventListener('mouseup', (ev) => {
+      if (pinMode || mode !== 'web' || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN) return;
+      const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
+      if (!active || active.kind !== 'browser' || active.liveWindowOpen) return;
+      const dims = getFrameDims();
+      const coords = mapSurfaceCoords(surface, ev, dims.w, dims.h);
+      if (!coords) return;
+      liveWs.send(
+        JSON.stringify({
+          type: 'mouseup',
+          x: coords.x,
+          y: coords.y,
+          button: ev.button === 2 ? 'right' : 'left',
+        }),
+      );
+    });
+
+    surface.addEventListener('click', (ev) => void handleSurfaceClick(ev, 1));
+    surface.addEventListener('dblclick', (ev) => void handleSurfaceClick(ev, 2));
+
+    surface.addEventListener(
+      'wheel',
+      (ev) => {
+        const active = currentState?.sessions.find((s) => s.id === selectedSessionId);
+        if (!active || active.kind !== 'browser' || pinMode || active.liveWindowOpen) return;
+        ev.preventDefault();
+        const dims = getFrameDims();
+        const scale = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? dims.h : 1;
+        wheelAccX += ev.deltaX * scale;
+        wheelAccY += ev.deltaY * scale;
+        const coords = mapSurfaceCoords(surface, ev, dims.w, dims.h);
+        if (coords) wheelLastCoords = coords;
+
+        if (mode === 'web' && liveWs && liveWsReady && liveWs.readyState === WebSocket.OPEN) {
+          setLiveWsMode('interactive');
+          if (wheelRafId === null) {
+            wheelRafId = window.requestAnimationFrame(() => {
+              wheelRafId = null;
+              const dx = Math.round(wheelAccX);
+              const dy = Math.round(wheelAccY);
+              wheelAccX = 0;
+              wheelAccY = 0;
+              if ((dx === 0 && dy === 0) || !liveWs || !liveWsReady || liveWs.readyState !== WebSocket.OPEN) {
+                return;
+              }
+              const payload: InteractiveInputEvent = {
+                type: 'wheel',
+                deltaX: dx,
+                deltaY: dy,
+                ...(wheelLastCoords ? { x: wheelLastCoords.x, y: wheelLastCoords.y } : {}),
+              };
+              liveWs.send(JSON.stringify(payload));
+            });
+          }
+          return;
+        }
+
+        const now = Date.now();
+        if (now - lastWheelTs < 80) return;
+        lastWheelTs = now;
+        const dx = Math.round(wheelAccX);
+        const dy = Math.round(wheelAccY);
+        wheelAccX = 0;
+        wheelAccY = 0;
+        if (dx === 0 && dy === 0) return;
+        void callInteractiveInput(active.id, {
+          type: 'wheel',
+          deltaX: dx,
+          deltaY: dy,
+          ...(wheelLastCoords ? { x: wheelLastCoords.x, y: wheelLastCoords.y } : {}),
+        })
+          .then((frame) => {
+            if (frame) renderSnapshot(frame);
+          })
+          .catch(() => {});
+      },
+      { passive: false },
+    );
   };
+
+  wireSurfaceEvents(el<HTMLCanvasElement>('snapshot-canvas'));
+  wireSurfaceEvents(el<HTMLImageElement>('snapshot-img'));
 
   el<HTMLFormElement>('cred-form').onsubmit = async (ev) => {
     ev.preventDefault();
@@ -1274,7 +1649,7 @@ async function boot(): Promise<void> {
       connectLiveWs(selectedSessionId);
     });
     es.addEventListener('snapshot', (ev) => {
-      if (liveWsReady) return;
+      if (liveWsReady || liveCanvasActive) return;
       const parsed = JSON.parse((ev as MessageEvent).data) as {
         sessionId: string;
         frame: SnapshotFrame;
@@ -1287,9 +1662,8 @@ async function boot(): Promise<void> {
         }
       }
     });
-    const debouncedRefresh = () => void refreshState();
     for (const evt of ['action', 'session_update', 'approval', 'handoff', 'focus', 'credentials_changed', 'policies_changed']) {
-      es.addEventListener(evt, debouncedRefresh);
+      es.addEventListener(evt, scheduleRefreshState);
     }
   } catch {
     startPolling(2200);

@@ -385,6 +385,14 @@ export class AgentDeskClient {
     });
   }
 
+  clipboardCopy(sessionId: string, cut = false): Promise<{ ok: true; text: string }> {
+    return this.call('browser.clipboardCopy', { sessionId, cut });
+  }
+
+  clipboardPaste(sessionId: string, text: string): Promise<{ ok: true }> {
+    return this.call('browser.clipboardPaste', { sessionId, text });
+  }
+
   reload(sessionId: string): Promise<{ ok: true; url: string; snapshot: SnapshotFrame | null }> {
     return this.call('browser.reload', { sessionId });
   }

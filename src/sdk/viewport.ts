@@ -43,6 +43,8 @@ export interface AgentDeskWebClient {
     sessionId: string,
     event: InteractiveInputEvent,
   ): Promise<{ ok: true; url: string; snapshot: SnapshotFrame | null }>;
+  copySelection(sessionId: string, cut?: boolean): Promise<{ ok: true; text: string }>;
+  pasteText(sessionId: string, text: string): Promise<{ ok: true }>;
   configure(
     sessionId: string,
     cfg: {
@@ -148,6 +150,32 @@ export function createAgentDeskWebClient(
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       return (await resp.json()) as { ok: true; url: string; snapshot: SnapshotFrame | null };
+    },
+
+    async copySelection(sessionId, cut = false) {
+      const resp = await fetch(
+        apiUrl(`/sessions/${encodeURIComponent(sessionId)}/clipboard/copy`),
+        {
+          method: 'POST',
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ cut }),
+        },
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return (await resp.json()) as { ok: true; text: string };
+    },
+
+    async pasteText(sessionId, text) {
+      const resp = await fetch(
+        apiUrl(`/sessions/${encodeURIComponent(sessionId)}/clipboard/paste`),
+        {
+          method: 'POST',
+          headers: buildHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ text }),
+        },
+      );
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return (await resp.json()) as { ok: true };
     },
 
     async configure(sessionId, cfg) {
@@ -299,6 +327,7 @@ export interface ViewportControllerOptions {
   onState?: (state: ObserverStatePayload) => void;
   onFrame?: (meta: { width: number; height: number; ts: number }) => void;
   onModeChange?: (mode: StreamMode) => void;
+  onClipboardCopy?: (text: string, cut: boolean) => void;
   onPinned?: (audit: LayoutAuditResult) => void;
   onError?: (err: unknown) => void;
 }
@@ -335,15 +364,94 @@ const SPECIAL_KEYS = new Set([
   'PageDown',
 ]);
 
-function mapKeyboardEvent(ev: KeyboardEvent): string | null {
-  if (ev.metaKey || ev.ctrlKey) {
-    const k = ev.key.toLowerCase();
-    if (k === 'a' || k === 'c' || k === 'x' || k === 'z') {
-      return `${ev.metaKey ? 'Meta' : 'Control'}+${k}`;
+export type KeyboardIntent =
+  | { kind: 'copy'; cut: boolean }
+  | { kind: 'paste' }
+  | { kind: 'key'; key: string }
+  | { kind: 'text'; text: string }
+  | { kind: 'ignore' };
+
+/**
+ * Layout-independent keyboard classifier (uses physical `ev.code` so Russian/English/other
+ * layouts all trigger Copy/Cut/Paste/Select-All/Undo identically) and preserves modifiers
+ * on special navigation/editing keys. Zero Node.js dependencies.
+ */
+export function classifyKeyboardShortcut(ev: {
+  key: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}): KeyboardIntent {
+  const hasPrimary = Boolean(ev.metaKey || ev.ctrlKey);
+  const mod = ev.metaKey ? 'Meta' : 'Control';
+  const code = ev.code || '';
+  const lowerKey = ev.key.toLowerCase();
+
+  if (hasPrimary && !ev.altKey) {
+    const isCode = (targetCode: string, fallbackChar: string) =>
+      code ? code === targetCode : lowerKey === fallbackChar;
+
+    if (isCode('KeyC', 'c')) return { kind: 'copy', cut: false };
+    if (isCode('KeyX', 'x')) return { kind: 'copy', cut: true };
+    if (isCode('KeyV', 'v')) return { kind: 'paste' };
+    if (isCode('KeyA', 'a')) return { kind: 'key', key: `${mod}+a` };
+    if (isCode('KeyZ', 'z')) {
+      return { kind: 'key', key: ev.shiftKey ? `${mod}+Shift+z` : `${mod}+z` };
     }
-    return null;
+    if (isCode('KeyY', 'y')) return { kind: 'key', key: `${mod}+Shift+z` };
   }
-  return SPECIAL_KEYS.has(ev.key) ? ev.key : null;
+
+  if (SPECIAL_KEYS.has(ev.key)) {
+    const mods: string[] = [];
+    if (ev.metaKey) mods.push('Meta');
+    if (ev.ctrlKey) mods.push('Control');
+    if (ev.altKey) mods.push('Alt');
+    if (ev.shiftKey) mods.push('Shift');
+    return { kind: 'key', key: mods.length > 0 ? `${mods.join('+')}+${ev.key}` : ev.key };
+  }
+
+  if (ev.key.length === 1 && !hasPrimary) {
+    return { kind: 'text', text: ev.key };
+  }
+  return { kind: 'ignore' };
+}
+
+/**
+ * Writes text to the host system clipboard via Clipboard API with a non-scrolling
+ * offscreen textarea execCommand('copy') fallback for WebViews/non-secure contexts.
+ */
+export async function writeTextToSystemClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback.
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    const prevFocus = document.activeElement as HTMLElement | null;
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    prevFocus?.focus?.({ preventScroll: true });
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -380,7 +488,19 @@ export function attachViewportController(
   let lastFitW = 0;
   let lastFitH = 0;
   let lastWheelTs = 0;
-  let lastMoveTs = 0;
+  let wheelAccX = 0;
+  let wheelAccY = 0;
+  let wheelLastCoords: { x: number; y: number } | null = null;
+  let wheelRafId: number | null = null;
+  let pendingMoveCoords: { x: number; y: number } | null = null;
+  let moveRafId: number | null = null;
+  let canvasDecoding = false;
+  let pendingCanvasFrame: { blob: Blob; w: number; h: number; ts: number } | null = null;
+  let readyBitmap: { bitmap: ImageBitmap; w: number; h: number; ts: number } | null = null;
+  let paintRafId: number | null = null;
+  let lastCanvasBgKey = '';
+  let lastPasteEventTs = 0;
+  let pasteFallbackTimer: number | null = null;
   let destroyed = false;
 
   const setStreamMode = (next: StreamMode) => {
@@ -411,11 +531,97 @@ export function attachViewportController(
 
   const targetEl: HTMLElement = (canvas ?? img)!;
 
-  const drawCanvasFrame = async (blob: Blob, w: number, h: number, ts: number) => {
-    if (!canvas || destroyed) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+  const paintReadyBitmap = () => {
+    paintRafId = null;
+    const entry = readyBitmap;
+    readyBitmap = null;
+    if (!entry) return;
+    const { bitmap, w, h, ts } = entry;
+    if (!canvas || destroyed) {
+      bitmap.close();
+      return;
+    }
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      bitmap.close();
+      return;
+    }
 
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || w));
+    const cssH = Math.max(1, Math.round(rect.height || h));
+    const targetW = cssW * dpr;
+    const targetH = cssH * dpr;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      lastCanvasBgKey = '';
+    }
+
+    const srcRatio = bitmap.width / Math.max(1, bitmap.height);
+    const dstRatio = targetW / Math.max(1, targetH);
+    let drawW = targetW;
+    let drawH = targetH;
+    let ox = 0;
+    let oy = 0;
+    if (srcRatio > dstRatio) {
+      drawH = targetW / srcRatio;
+      oy = (targetH - drawH) / 2;
+    } else {
+      drawW = targetH * srcRatio;
+      ox = (targetW - drawW) / 2;
+    }
+    if (ox > 0.5 || oy > 0.5) {
+      const bgKey = `${targetW}x${targetH}:${Math.round(ox)}:${Math.round(oy)}:${Math.round(drawW)}:${Math.round(drawH)}`;
+      if (bgKey !== lastCanvasBgKey) {
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, targetW, targetH);
+        lastCanvasBgKey = bgKey;
+      }
+    }
+    ctx.drawImage(bitmap, ox, oy, drawW, drawH);
+    bitmap.close();
+
+    frameWidth = w;
+    frameHeight = h;
+    options.onFrame?.({ width: w, height: h, ts });
+  };
+
+  const drawCanvasFrame = (blob: Blob, w: number, h: number, ts: number) => {
+    if (!canvas || destroyed) return;
+    if (typeof createImageBitmap === 'function') {
+      if (canvasDecoding) {
+        pendingCanvasFrame = { blob, w, h, ts };
+        return;
+      }
+      canvasDecoding = true;
+      createImageBitmap(blob)
+        .then((bitmap) => {
+          if (destroyed) {
+            bitmap.close();
+            return;
+          }
+          if (readyBitmap) readyBitmap.bitmap.close();
+          readyBitmap = { bitmap, w, h, ts };
+          if (paintRafId === null) {
+            paintRafId = window.requestAnimationFrame(paintReadyBitmap);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          canvasDecoding = false;
+          if (pendingCanvasFrame && !destroyed) {
+            const latest = pendingCanvasFrame;
+            pendingCanvasFrame = null;
+            drawCanvasFrame(latest.blob, latest.w, latest.h, latest.ts);
+          }
+        });
+      return;
+    }
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const rect = canvas.getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width || w));
@@ -424,45 +630,18 @@ export function attachViewportController(
       canvas.width = cssW * dpr;
       canvas.height = cssH * dpr;
     }
-
-    if (typeof createImageBitmap === 'function') {
-      const bitmap = await createImageBitmap(blob);
-      if (destroyed) {
-        bitmap.close();
-        return;
+    const url = URL.createObjectURL(blob);
+    const loader = new Image();
+    loader.onload = () => {
+      if (!destroyed) {
+        ctx.drawImage(loader, 0, 0, canvas.width, canvas.height);
+        frameWidth = w;
+        frameHeight = h;
+        options.onFrame?.({ width: w, height: h, ts });
       }
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const srcRatio = bitmap.width / bitmap.height;
-      const dstRatio = canvas.width / canvas.height;
-      let drawW = canvas.width;
-      let drawH = canvas.height;
-      let ox = 0;
-      let oy = 0;
-      if (srcRatio > dstRatio) {
-        drawH = canvas.width / srcRatio;
-        oy = (canvas.height - drawH) / 2;
-      } else {
-        drawW = canvas.height * srcRatio;
-        ox = (canvas.width - drawW) / 2;
-      }
-      ctx.drawImage(bitmap, ox, oy, drawW, drawH);
-      bitmap.close();
-    } else {
-      const url = URL.createObjectURL(blob);
-      const loader = new Image();
-      loader.onload = () => {
-        if (!destroyed) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-          ctx.drawImage(loader, 0, 0, canvas.width, canvas.height);
-        }
-        URL.revokeObjectURL(url);
-      };
-      loader.src = url;
-    }
-
-    frameWidth = w;
-    frameHeight = h;
-    options.onFrame?.({ width: w, height: h, ts });
+      URL.revokeObjectURL(url);
+    };
+    loader.src = url;
   };
 
   const renderBinaryFrame = async () => {
@@ -480,7 +659,7 @@ export function attachViewportController(
       const h = res.height ?? frameHeight;
       const ts = res.ts ?? Date.now();
       if (canvas) {
-        await drawCanvasFrame(res.blob, w, h, ts);
+        drawCanvasFrame(res.blob, w, h, ts);
       } else if (img) {
         const nextUrl = URL.createObjectURL(res.blob);
         img.src = nextUrl;
@@ -574,12 +753,19 @@ export function attachViewportController(
     if (pinMode) return;
     setStreamMode('interactive');
     if (!ws || !wsReady || ws.readyState !== WebSocket.OPEN) return;
-    const now = Date.now();
-    if (now - lastMoveTs < 30) return;
-    lastMoveTs = now;
     const coords = mapPointerCoords(ev);
     if (!coords) return;
-    ws.send(JSON.stringify({ type: 'mousemove', x: coords.x, y: coords.y }));
+    pendingMoveCoords = coords;
+    if (moveRafId === null) {
+      moveRafId = window.requestAnimationFrame(() => {
+        moveRafId = null;
+        const next = pendingMoveCoords;
+        pendingMoveCoords = null;
+        if (!destroyed && next && ws && wsReady && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'mousemove', x: next.x, y: next.y }));
+        }
+      });
+    }
   };
 
   const onMouseDown = (ev: MouseEvent) => {
@@ -641,34 +827,130 @@ export function attachViewportController(
     if (pinMode) return;
     ev.preventDefault();
     setStreamMode('interactive');
+    const scale = ev.deltaMode === 1 ? 40 : ev.deltaMode === 2 ? frameHeight : 1;
+    wheelAccX += ev.deltaX * scale;
+    wheelAccY += ev.deltaY * scale;
+    const coords = mapPointerCoords(ev);
+    if (coords) wheelLastCoords = coords;
+
+    if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+      if (wheelRafId === null) {
+        wheelRafId = window.requestAnimationFrame(() => {
+          wheelRafId = null;
+          const dx = Math.round(wheelAccX);
+          const dy = Math.round(wheelAccY);
+          wheelAccX = 0;
+          wheelAccY = 0;
+          if (destroyed || (dx === 0 && dy === 0) || !ws || !wsReady || ws.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          ws.send(
+            JSON.stringify({
+              type: 'wheel',
+              deltaX: dx,
+              deltaY: dy,
+              ...(wheelLastCoords ? { x: wheelLastCoords.x, y: wheelLastCoords.y } : {}),
+            }),
+          );
+        });
+      }
+      return;
+    }
+
     const now = Date.now();
-    if (now - lastWheelTs < 24) return;
+    if (now - lastWheelTs < 80) return;
     lastWheelTs = now;
-    sendInputFast({ type: 'wheel', deltaX: ev.deltaX, deltaY: ev.deltaY });
+    const dx = Math.round(wheelAccX);
+    const dy = Math.round(wheelAccY);
+    wheelAccX = 0;
+    wheelAccY = 0;
+    if (dx === 0 && dy === 0) return;
+    sendInputFast({
+      type: 'wheel',
+      deltaX: dx,
+      deltaY: dy,
+      ...(wheelLastCoords ? { x: wheelLastCoords.x, y: wheelLastCoords.y } : {}),
+    });
+  };
+
+  const isContainerFocused = (): boolean => {
+    const activeEl = document.activeElement;
+    if (!activeEl) return false;
+    return activeEl === container || container.contains(activeEl);
+  };
+
+  const triggerCopySelection = (cut: boolean) => {
+    void flushText().then(() => {
+      if (destroyed) return;
+      if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'clipboard_copy', cut }));
+        return;
+      }
+      void client
+        .copySelection(sessionId, cut)
+        .then(async (res) => {
+          if (res.text) {
+            await writeTextToSystemClipboard(res.text);
+            options.onClipboardCopy?.(res.text, cut);
+          }
+        })
+        .catch((err) => options.onError?.(err));
+    });
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (pinMode) return;
     setStreamMode('interactive');
-    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'v') return;
-    const mapped = mapKeyboardEvent(ev);
-    if (mapped) {
+    const intent = classifyKeyboardShortcut(ev);
+    if (intent.kind === 'copy') {
       ev.preventDefault();
-      void flushText().then(() => sendInputFast({ type: 'key', key: mapped }));
+      triggerCopySelection(intent.cut);
       return;
     }
-    if (ev.key.length === 1 && !ev.metaKey && !ev.ctrlKey) {
+    if (intent.kind === 'paste') {
+      const armedAt = Date.now();
+      if (pasteFallbackTimer !== null) window.clearTimeout(pasteFallbackTimer);
+      pasteFallbackTimer = window.setTimeout(() => {
+        pasteFallbackTimer = null;
+        if (destroyed || lastPasteEventTs >= armedAt) return;
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+          void navigator.clipboard
+            .readText()
+            .then((text) => {
+              if (!destroyed && text && lastPasteEventTs < armedAt) {
+                void flushText().then(() => sendInputFast({ type: 'insertText', text }));
+              }
+            })
+            .catch(() => {});
+        }
+      }, 40);
+      return;
+    }
+    if (intent.kind === 'key') {
       ev.preventDefault();
-      queueText(ev.key);
+      void flushText().then(() => sendInputFast({ type: 'key', key: intent.key }));
+      return;
+    }
+    if (intent.kind === 'text') {
+      ev.preventDefault();
+      queueText(intent.text);
     }
   };
 
   const onPaste = (ev: ClipboardEvent) => {
     if (pinMode) return;
+    if (ev.currentTarget === window && !isContainerFocused()) return;
     const text = ev.clipboardData?.getData('text/plain');
     if (text) {
       ev.preventDefault();
-      queueText(text);
+      ev.stopPropagation();
+      lastPasteEventTs = Date.now();
+      if (pasteFallbackTimer !== null) {
+        window.clearTimeout(pasteFallbackTimer);
+        pasteFallbackTimer = null;
+      }
+      setStreamMode('interactive');
+      void flushText().then(() => sendInputFast({ type: 'insertText', text }));
     }
   };
 
@@ -698,6 +980,7 @@ export function attachViewportController(
   targetEl.addEventListener('wheel', onWheel, { passive: false });
   container.addEventListener('keydown', onKeyDown);
   container.addEventListener('paste', onPaste);
+  window.addEventListener('paste', onPaste);
 
   const ro =
     typeof ResizeObserver !== 'undefined'
@@ -716,6 +999,21 @@ export function attachViewportController(
       };
       sock.onmessage = (ev) => {
         if (destroyed) return;
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data) as { type?: string; text?: string; cut?: boolean };
+            if (msg.type === 'clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
+              const clipText = msg.text;
+              const isCut = Boolean(msg.cut);
+              void writeTextToSystemClipboard(clipText).then(() => {
+                options.onClipboardCopy?.(clipText, isCut);
+              });
+            }
+          } catch {
+            // Ignore malformed control frame.
+          }
+          return;
+        }
         if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
           const view = new DataView(ev.data);
           const w = view.getUint16(0, false);
@@ -723,7 +1021,7 @@ export function attachViewportController(
           const ts = view.getUint32(4, false);
           const jpegBlob = new Blob([ev.data.slice(8)], { type: 'image/jpeg' });
           if (canvas) {
-            void drawCanvasFrame(jpegBlob, w, h, ts);
+            drawCanvasFrame(jpegBlob, w, h, ts);
           } else if (img) {
             const nextUrl = URL.createObjectURL(jpegBlob);
             img.src = nextUrl;
@@ -779,6 +1077,15 @@ export function attachViewportController(
       if (idleModeTimer !== null) window.clearTimeout(idleModeTimer);
       if (textTimer !== null) window.clearTimeout(textTimer);
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+      if (wheelRafId !== null) window.cancelAnimationFrame(wheelRafId);
+      if (moveRafId !== null) window.cancelAnimationFrame(moveRafId);
+      if (paintRafId !== null) window.cancelAnimationFrame(paintRafId);
+      if (pasteFallbackTimer !== null) window.clearTimeout(pasteFallbackTimer);
+      if (readyBitmap) {
+        readyBitmap.bitmap.close();
+        readyBitmap = null;
+      }
+      pendingCanvasFrame = null;
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl);
       targetEl.removeEventListener('pointerenter', onPointerEnter);
       targetEl.removeEventListener('mousemove', onPointerMove);
@@ -788,6 +1095,7 @@ export function attachViewportController(
       targetEl.removeEventListener('wheel', onWheel);
       container.removeEventListener('keydown', onKeyDown);
       container.removeEventListener('paste', onPaste);
+      window.removeEventListener('paste', onPaste);
     },
     setAutoFit(enabled) {
       autoFit = enabled;

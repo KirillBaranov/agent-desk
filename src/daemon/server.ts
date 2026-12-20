@@ -502,6 +502,24 @@ export function createHubHttpServer(
         return;
       }
 
+      const clipCopyMatch = path.match(/^\/api\/sessions\/([^/]+)\/clipboard\/copy$/);
+      if (method === 'POST' && clipCopyMatch) {
+        const sessionId = decodeURIComponent(clipCopyMatch[1]);
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const result = await hub.browser.clipboardCopy(sessionId, { cut: Boolean(body.cut) });
+        sendJson(res, 200, result, originHeader);
+        return;
+      }
+
+      const clipPasteMatch = path.match(/^\/api\/sessions\/([^/]+)\/clipboard\/paste$/);
+      if (method === 'POST' && clipPasteMatch) {
+        const sessionId = decodeURIComponent(clipPasteMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await hub.browser.clipboardPaste(sessionId, String(body.text ?? ''));
+        sendJson(res, 200, result, originHeader);
+        return;
+      }
+
       if (method === 'POST' && path === '/api/policies') {
         const body = await readJsonBody(req);
         const result = await hub.managePolicy(
@@ -663,6 +681,19 @@ export function createHubHttpServer(
             const next = msg.mode === 'interactive' ? 'interactive' : 'preview';
             setMode(next);
             ws?.sendText(JSON.stringify({ type: 'mode', mode: next }));
+            return;
+          }
+          if (msg.type === 'clipboard_copy') {
+            const cut = Boolean(msg.cut);
+            const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+            void hub.browser
+              .clipboardCopy(sessionId, { cut })
+              .then((res) => {
+                ws?.sendText(JSON.stringify({ type: 'clipboard', text: res.text, cut, requestId }));
+              })
+              .catch(() => {
+                ws?.sendText(JSON.stringify({ type: 'clipboard', text: '', cut, requestId }));
+              });
             return;
           }
           if (typeof msg.type === 'string') {

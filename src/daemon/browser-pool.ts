@@ -128,6 +128,11 @@ interface BrowserSessionState {
   refreshTimer?: NodeJS.Timeout;
   refreshing: boolean;
   cdpSession?: CDPSession;
+  cdpSessionPage?: Page;
+  cdpScreencastAttached?: boolean;
+  mouseButtonsMask: number;
+  lastMousePos: { x: number; y: number };
+  lastHumanMetaEmitTs: number;
   previewViewers: number;
   interactiveViewers: number;
   streamMode: StreamMode | null;
@@ -259,6 +264,30 @@ function sanitizeProfileName(name: string): string {
     throw new Error('Profile name must contain alphanumeric characters and cannot be "ephemeral"');
   }
   return cleaned;
+}
+
+const EDITING_SHORTCUT_SUFFIXES = new Set([
+  'a',
+  'c',
+  'v',
+  'x',
+  'z',
+  'y',
+  'Shift+z',
+  'ArrowLeft',
+  'ArrowRight',
+  'Backspace',
+]);
+
+function normalizeShortcutKey(key: string): string {
+  const isDarwin = process.platform === 'darwin';
+  const match = key.match(/^(Control|Ctrl|Meta)\+(.+)$/);
+  if (!match) return key;
+  const [, rawMod, rest] = match;
+  if (!EDITING_SHORTCUT_SUFFIXES.has(rest)) return key;
+  const targetMod = isDarwin ? 'Meta' : 'Control';
+  if (rawMod === targetMod) return key;
+  return `${targetMod}+${rest}`;
 }
 
 async function fileExists(path: string): Promise<boolean> {
@@ -579,6 +608,9 @@ export class BrowserPool {
       downloads: [],
       refTargets: new Map(),
       refreshing: false,
+      mouseButtonsMask: 0,
+      lastMousePos: { x: Math.round(viewport.width / 2), y: Math.round(viewport.height / 2) },
+      lastHumanMetaEmitTs: 0,
       previewViewers: 0,
       interactiveViewers: 0,
       streamMode: null,
@@ -1558,18 +1590,39 @@ export class BrowserPool {
     });
   }
 
-  private async stopCdpSession(state: BrowserSessionState): Promise<void> {
+  private async stopCdpSession(state: BrowserSessionState, detach = true): Promise<void> {
     if (state.screencastFallbackTimer) {
       clearInterval(state.screencastFallbackTimer);
       state.screencastFallbackTimer = undefined;
     }
     state.streamMode = null;
     const cdp = state.cdpSession;
-    state.cdpSession = undefined;
+    if (detach) {
+      state.cdpSession = undefined;
+      state.cdpSessionPage = undefined;
+      state.cdpScreencastAttached = false;
+    }
     if (cdp) {
       await cdp.send('Page.stopScreencast').catch(() => {});
-      await cdp.detach().catch(() => {});
+      if (detach) {
+        await cdp.detach().catch(() => {});
+      }
     }
+  }
+
+  private async ensureCdpSession(state: BrowserSessionState): Promise<CDPSession> {
+    this.syncActivePage(state);
+    if (state.cdpSession && state.cdpSessionPage === state.page) {
+      return state.cdpSession;
+    }
+    if (state.cdpSession) {
+      await this.stopCdpSession(state, true);
+    }
+    const cdp = await state.context.newCDPSession(state.page);
+    state.cdpSession = cdp;
+    state.cdpSessionPage = state.page;
+    state.cdpScreencastAttached = false;
+    return cdp;
   }
 
   private getDesiredStreamMode(state: BrowserSessionState): StreamMode | null {
@@ -1580,24 +1633,33 @@ export class BrowserPool {
 
   /**
    * Synchronizes CDP Page.startScreencast with active viewers:
-   * - `interactive`: up to 60 FPS native 2× Retina binary JPEG (quality 82)
+   * - `interactive`: up to 60 FPS native 2× Retina binary JPEG (quality 78)
    * - `preview`:     ~5 FPS throttled snapshots (quality 88)
    * Uses --force-device-scale-factor=2 so CDP outputs crisp 2× frames directly.
    */
   private async syncScreencastMode(state: BrowserSessionState): Promise<void> {
     if (state.liveWindow || state.page.isClosed()) {
-      await this.stopCdpSession(state);
+      await this.stopCdpSession(state, true);
       return;
     }
     const desired = this.getDesiredStreamMode(state);
     if (!desired) {
-      await this.stopCdpSession(state);
+      await this.stopCdpSession(state, true);
       return;
     }
-    if (state.cdpSession && state.streamMode === desired) return;
+    this.syncActivePage(state);
+    if (
+      state.cdpSession &&
+      state.cdpSessionPage === state.page &&
+      state.cdpScreencastAttached &&
+      state.streamMode === desired
+    ) {
+      return;
+    }
 
     const prevMode = state.streamMode;
-    await this.stopCdpSession(state);
+    const reuseCdp = Boolean(state.cdpSession && state.cdpSessionPage === state.page);
+    await this.stopCdpSession(state, !reuseCdp);
     state.streamMode = desired;
     if (prevMode === 'interactive' && desired === 'preview') {
       state.lastPreviewSnapshotTs = 0;
@@ -1606,53 +1668,54 @@ export class BrowserPool {
     const maxDim = desired === 'interactive' ? 1440 : 2048;
 
     try {
-      this.syncActivePage(state);
-      const cdp = await state.context.newCDPSession(state.page);
-      state.cdpSession = cdp;
+      const cdp = await this.ensureCdpSession(state);
 
-      cdp.on('Page.screencastFrame', (payload: { data: string; sessionId: number }) => {
-        void cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {});
-        if (state.cdpSession !== cdp || state.liveWindow || state.page.isClosed()) return;
-        const now = Date.now();
-        const wantInteractive = state.interactiveViewers > 0;
-        const emitBinary = wantInteractive
-          ? now - state.lastBinaryEmitTs >= 14
-          : now - state.lastBinaryEmitTs >= 180;
-        const emitPreview = now - state.lastPreviewSnapshotTs >= 200;
+      if (!state.cdpScreencastAttached) {
+        state.cdpScreencastAttached = true;
+        cdp.on('Page.screencastFrame', (payload: { data: string; sessionId: number }) => {
+          void cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {});
+          if (state.cdpSession !== cdp || state.liveWindow || state.page.isClosed()) return;
+          const now = Date.now();
+          const wantInteractive = state.interactiveViewers > 0;
+          const emitBinary = wantInteractive
+            ? now - state.lastBinaryEmitTs >= 14
+            : now - state.lastBinaryEmitTs >= 180;
+          const emitPreview = now - state.lastPreviewSnapshotTs >= 200;
 
-        if (!emitBinary && !emitPreview) return;
+          if (!emitBinary && !emitPreview) return;
 
-        const w = state.viewport.width;
-        const h = state.viewport.height;
+          const w = state.viewport.width;
+          const h = state.viewport.height;
 
-        if (emitBinary && state.binaryListeners.size > 0) {
-          state.lastBinaryEmitTs = now;
-          const bytes = Buffer.from(payload.data, 'base64');
-          const pkt: BinaryFramePacket = { width: w, height: h, ts: now, mimeType: 'image/jpeg', bytes };
-          for (const listener of state.binaryListeners) {
-            if (listener.mode === 'interactive' || emitPreview) {
-              try {
-                listener.send(pkt);
-              } catch {
-                // Ignore broken viewer socket.
+          if (emitBinary && state.binaryListeners.size > 0) {
+            state.lastBinaryEmitTs = now;
+            const bytes = Buffer.from(payload.data, 'base64');
+            const pkt: BinaryFramePacket = { width: w, height: h, ts: now, mimeType: 'image/jpeg', bytes };
+            for (const listener of state.binaryListeners) {
+              if (listener.mode === 'interactive' || emitPreview) {
+                try {
+                  listener.send(pkt);
+                } catch {
+                  // Ignore broken viewer socket.
+                }
               }
             }
           }
-        }
 
-        if (emitPreview) {
-          state.lastPreviewSnapshotTs = now;
-          state.lastFrameEmitTs = now;
-          this.sessions.setSnapshot(state.id, {
-            ts: now,
-            mimeType: 'image/jpeg',
-            dataBase64: payload.data,
-            width: w,
-            height: h,
-            marker: state.lastMarker,
-          });
-        }
-      });
+          if (emitPreview) {
+            state.lastPreviewSnapshotTs = now;
+            state.lastFrameEmitTs = now;
+            this.sessions.setSnapshot(state.id, {
+              ts: now,
+              mimeType: 'image/jpeg',
+              dataBase64: payload.data,
+              width: w,
+              height: h,
+              marker: state.lastMarker,
+            });
+          }
+        });
+      }
 
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
@@ -1662,7 +1725,7 @@ export class BrowserPool {
         everyNthFrame: 1,
       });
     } catch {
-      await this.stopCdpSession(state);
+      await this.stopCdpSession(state, true);
       const interval = desired === 'interactive' ? 60 : 300;
       state.screencastFallbackTimer = setInterval(() => {
         if (state.refreshing || state.liveWindow || state.page.isClosed()) return;
@@ -1763,44 +1826,266 @@ export class BrowserPool {
 
   /**
    * Zero-sleep low-latency input path for live 60 FPS WebSocket sessions.
-   * CDP screencast delivers the visual update automatically (~8–16 ms).
+   * Dispatches directly via CDP Input.dispatchMouseEvent / Input.insertText
+   * to bypass Playwright wrapper locks and keep cursor-targeted wheel smooth.
    */
   async fastInput(sessionId: string, event: InteractiveInputEvent): Promise<void> {
     const state = this.getState(sessionId);
     this.syncActivePage(state);
     if (state.page.isClosed()) return;
 
+    const getCdp = async (): Promise<CDPSession | null> => {
+      try {
+        return await this.ensureCdpSession(state);
+      } catch {
+        return null;
+      }
+    };
+
+    const buttonBit = (btn?: 'left' | 'right') => (btn === 'right' ? 2 : 1);
+
     if (event.type === 'mousemove') {
-      await state.page.mouse.move(event.x, event.y);
+      state.lastMousePos = { x: event.x, y: event.y };
+      const cdp = await getCdp();
+      if (cdp) {
+        await cdp
+          .send('Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: event.x,
+            y: event.y,
+            button: 'none',
+            buttons: state.mouseButtonsMask,
+          })
+          .catch(() => state.page.mouse.move(event.x, event.y));
+      } else {
+        await state.page.mouse.move(event.x, event.y);
+      }
       return;
     }
-    if (event.type === 'mousedown') {
-      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
-      await state.page.mouse.move(event.x, event.y);
-      await state.page.mouse.down({ button: event.button ?? 'left' });
-    } else if (event.type === 'mouseup') {
-      await state.page.mouse.move(event.x, event.y);
-      await state.page.mouse.up({ button: event.button ?? 'left' });
-    } else if (event.type === 'click') {
-      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
-      await state.page.mouse.click(event.x, event.y, {
-        button: event.button ?? 'left',
-        clickCount: event.clickCount ?? 1,
-      });
-    } else if (event.type === 'insertText' || event.type === 'type') {
-      await state.page.keyboard.insertText(event.text);
-    } else if (event.type === 'key') {
-      await state.page.keyboard.press(event.key);
-    } else if (event.type === 'wheel') {
-      await state.page.mouse.wheel(event.deltaX, event.deltaY);
+
+    if (event.type === 'wheel') {
+      const x = event.x !== undefined ? event.x : state.lastMousePos.x;
+      const y = event.y !== undefined ? event.y : state.lastMousePos.y;
+      if (event.x !== undefined && event.y !== undefined) {
+        state.lastMousePos = { x: event.x, y: event.y };
+      }
+      const cdp = await getCdp();
+      if (cdp) {
+        await cdp
+          .send('Input.dispatchMouseEvent', {
+            type: 'mouseWheel',
+            x,
+            y,
+            deltaX: event.deltaX,
+            deltaY: event.deltaY,
+          })
+          .catch(async () => {
+            await state.page.mouse.move(x, y);
+            await state.page.mouse.wheel(event.deltaX, event.deltaY);
+          });
+      } else {
+        await state.page.mouse.move(x, y);
+        await state.page.mouse.wheel(event.deltaX, event.deltaY);
+      }
+      return;
     }
 
+    if (event.type === 'mousedown') {
+      const btn = event.button ?? 'left';
+      state.lastMousePos = { x: event.x, y: event.y };
+      state.mouseButtonsMask |= buttonBit(btn);
+      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
+      const cdp = await getCdp();
+      if (cdp) {
+        await cdp
+          .send('Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x: event.x,
+            y: event.y,
+            button: btn,
+            buttons: state.mouseButtonsMask,
+            clickCount: 1,
+          })
+          .catch(async () => {
+            await state.page.mouse.move(event.x, event.y);
+            await state.page.mouse.down({ button: btn });
+          });
+      } else {
+        await state.page.mouse.move(event.x, event.y);
+        await state.page.mouse.down({ button: btn });
+      }
+    } else if (event.type === 'mouseup') {
+      const btn = event.button ?? 'left';
+      state.lastMousePos = { x: event.x, y: event.y };
+      state.mouseButtonsMask &= ~buttonBit(btn);
+      const cdp = await getCdp();
+      if (cdp) {
+        await cdp
+          .send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x: event.x,
+            y: event.y,
+            button: btn,
+            buttons: state.mouseButtonsMask,
+            clickCount: 1,
+          })
+          .catch(async () => {
+            await state.page.mouse.move(event.x, event.y);
+            await state.page.mouse.up({ button: btn });
+          });
+      } else {
+        await state.page.mouse.move(event.x, event.y);
+        await state.page.mouse.up({ button: btn });
+      }
+    } else if (event.type === 'click') {
+      const btn = event.button ?? 'left';
+      const clickCount = event.clickCount ?? 1;
+      const bit = buttonBit(btn);
+      state.lastMousePos = { x: event.x, y: event.y };
+      state.lastMarker = { x: Math.round(event.x), y: Math.round(event.y) };
+      const cdp = await getCdp();
+      if (cdp) {
+        try {
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseMoved',
+            x: event.x,
+            y: event.y,
+            button: 'none',
+            buttons: state.mouseButtonsMask,
+          });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x: event.x,
+            y: event.y,
+            button: btn,
+            buttons: state.mouseButtonsMask | bit,
+            clickCount,
+          });
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x: event.x,
+            y: event.y,
+            button: btn,
+            buttons: state.mouseButtonsMask,
+            clickCount,
+          });
+        } catch {
+          await state.page.mouse.click(event.x, event.y, { button: btn, clickCount });
+        }
+      } else {
+        await state.page.mouse.click(event.x, event.y, { button: btn, clickCount });
+      }
+    } else if (event.type === 'insertText' || event.type === 'type') {
+      const cdp = await getCdp();
+      if (cdp) {
+        await cdp
+          .send('Input.insertText', { text: event.text })
+          .catch(() => state.page.keyboard.insertText(event.text));
+      } else {
+        await state.page.keyboard.insertText(event.text);
+      }
+    } else if (event.type === 'key') {
+      await state.page.keyboard.press(normalizeShortcutKey(event.key));
+    }
+
+    const now = Date.now();
     const currentInfo = this.sessions.get(sessionId);
-    this.sessions.update(sessionId, {
-      currentUrl: state.page.url(),
-      humanActionsCount: (currentInfo?.humanActionsCount ?? 0) + 1,
-      lastHumanActionTs: Date.now(),
-    });
+    const nextUrl = state.page.url();
+    if (now - state.lastHumanMetaEmitTs >= 400 || nextUrl !== currentInfo?.currentUrl) {
+      state.lastHumanMetaEmitTs = now;
+      this.sessions.update(sessionId, {
+        currentUrl: nextUrl,
+        humanActionsCount: (currentInfo?.humanActionsCount ?? 0) + 1,
+        lastHumanActionTs: now,
+      });
+    }
+  }
+
+  async clipboardCopy(
+    sessionId: string,
+    options: { cut?: boolean } = {},
+  ): Promise<{ ok: true; text: string }> {
+    const state = this.getState(sessionId);
+    this.syncActivePage(state);
+    if (state.page.isClosed()) {
+      return { ok: true, text: '' };
+    }
+
+    const readSelection = async (): Promise<{ text: string; editable: boolean }> =>
+      state.page.evaluate(() => {
+        let doc: Document = document;
+        let active: Element | null = doc.activeElement;
+        const visited = new Set<Element>();
+
+        while (active && !visited.has(active)) {
+          visited.add(active);
+          if (active.shadowRoot && active.shadowRoot.activeElement) {
+            active = active.shadowRoot.activeElement;
+            continue;
+          }
+          if (active.tagName === 'IFRAME') {
+            try {
+              const frameDoc = (active as HTMLIFrameElement).contentDocument;
+              if (frameDoc) {
+                doc = frameDoc;
+                active = frameDoc.activeElement;
+                continue;
+              }
+            } catch {
+              break;
+            }
+          }
+          break;
+        }
+
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+          const input = active as HTMLInputElement | HTMLTextAreaElement;
+          if (input.tagName === 'INPUT' && input.type.toLowerCase() === 'password') {
+            return { text: '', editable: false };
+          }
+          const start = typeof input.selectionStart === 'number' ? input.selectionStart : 0;
+          const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+          return {
+            text: end > start ? input.value.slice(start, end) : '',
+            editable: !input.readOnly && !input.disabled,
+          };
+        }
+
+        const sel = doc.getSelection?.() ?? window.getSelection?.();
+        const text = sel ? sel.toString() : '';
+        const editable = Boolean(
+          active &&
+            (active as HTMLElement).isContentEditable,
+        );
+        return { text, editable };
+      });
+
+    let info: { text: string; editable: boolean } = { text: '', editable: false };
+    try {
+      info = await readSelection();
+    } catch {
+      return { ok: true, text: '' };
+    }
+
+    if (options.cut && info.text.length > 0 && info.editable) {
+      await state.page.keyboard.press(normalizeShortcutKey('Meta+x')).catch(() => {});
+      const after = await readSelection().catch(() => ({ text: '', editable: false }));
+      if (after.text === info.text) {
+        await state.page.keyboard.press('Backspace').catch(() => {});
+      }
+    }
+
+    return { ok: true, text: info.text };
+  }
+
+  async clipboardPaste(sessionId: string, text: string): Promise<{ ok: true }> {
+    const state = this.getState(sessionId);
+    this.syncActivePage(state);
+    if (state.page.isClosed() || !text) {
+      return { ok: true };
+    }
+    await this.fastInput(sessionId, { type: 'insertText', text });
+    return { ok: true };
   }
 
   async startTrace(
@@ -1880,11 +2165,14 @@ export class BrowserPool {
       await state.page.keyboard.insertText(event.text);
       await state.page.waitForTimeout(40).catch(() => {});
     } else if (event.type === 'key') {
-      await state.page.keyboard.press(event.key);
+      await state.page.keyboard.press(normalizeShortcutKey(event.key));
       await state.page.waitForTimeout(80).catch(() => {});
       this.syncActivePage(state);
       await state.page.waitForLoadState('domcontentloaded', { timeout: 4000 }).catch(() => {});
     } else if (event.type === 'wheel') {
+      if (event.x !== undefined && event.y !== undefined) {
+        await state.page.mouse.move(event.x, event.y);
+      }
       await state.page.mouse.wheel(event.deltaX, event.deltaY);
       await state.page.waitForTimeout(50).catch(() => {});
     }

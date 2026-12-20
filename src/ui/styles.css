@@ -525,7 +525,9 @@ body {
   box-shadow: inset 0 0 0 1.5px rgba(91, 148, 255, 0.55);
 }
 
-.snapshot-img {
+.snapshot-img,
+.snapshot-canvas {
+  display: block;
   max-width: 100%;
   max-height: 100%;
   width: auto;
@@ -541,7 +543,8 @@ body {
   padding: 0;
 }
 
-.snapshot-img.fit-mode {
+.snapshot-img.fit-mode,
+.snapshot-canvas.fit-mode {
   width: 100%;
   height: 100%;
   max-width: none;
@@ -552,11 +555,13 @@ body {
   box-shadow: none;
 }
 
-.snapshot-img.interactive-mode {
+.snapshot-img.interactive-mode,
+.snapshot-canvas.interactive-mode {
   cursor: pointer;
 }
 
-.snapshot-img.pick-mode {
+.snapshot-img.pick-mode,
+.snapshot-canvas.pick-mode {
   cursor: crosshair;
 }
 

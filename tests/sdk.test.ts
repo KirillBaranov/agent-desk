@@ -9,19 +9,22 @@ import esbuild from 'esbuild';
 import { AgentDeskClient } from '../src/sdk/client.js';
 import { AgentDeskHub, createHubHttpServer } from '../src/sdk/core.js';
 import { createAgentDeskProxy } from '../src/sdk/proxy.js';
+import { classifyKeyboardShortcut } from '../src/sdk/viewport.js';
 import { loadConfig } from '../src/shared/config.js';
 
 test('SDK AgentDeskClient + 60 FPS binary WebSocket + namespace isolation + tracing + proxy work end-to-end', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-desk-sdk-'));
   const token = 'sdk-test-token-0123456789abcdef0123';
 
-  // Local 60 FPS animated test target page with clickable button
+  // Local 60 FPS animated test target page with clickable button and clipboard inputs
   const targetServer = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><html><title>SDK Target</title>
 <body style="margin:0;padding:24px;font-family:sans-serif;background:#0f172a;color:#fff">
   <h1 id="hdr">Hello SDK</h1>
   <button id="btn" style="padding:12px 20px;font-size:16px" onclick="document.getElementById('hdr').textContent='WS_CLICKED'">Tap Me</button>
+  <input id="txt" type="text" value="" style="display:block;margin-top:12px;padding:8px" />
+  <input id="pw" type="password" value="super-secret-pw" style="display:block;margin-top:8px;padding:8px" />
   <div id="box" style="margin-top:20px;width:72px;height:72px;background:#3b82f6;border-radius:12px"></div>
   <script>
     let x = 0;
@@ -200,6 +203,70 @@ test('SDK AgentDeskClient + 60 FPS binary WebSocket + namespace isolation + trac
       else await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(clicked, true, 'WS fastInput click did not reach page');
+
+    // Bidirectional clipboard: paste via proxy -> Select All (Control+a normalized) -> WS clipboard_copy -> cut -> password guard
+    const pasteResp = await fetch(`${studioUrl}/api/agent-desk/sessions/${sidA}/clipboard/paste`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Привет Clipboard!' }),
+    });
+    assert.equal(pasteResp.status, 200);
+    // Focus #txt first and paste into it
+    await clientA.act({
+      sessionId: sidA,
+      action: 'eval',
+      expression: '(() => { const el = document.getElementById("txt"); el.focus(); el.value = ""; return true; })()',
+    });
+    await clientA.clipboardPaste(sidA, 'Привет Clipboard!');
+    // Use Control+a to confirm macOS normalization selects all inside #txt
+    await clientA.interactiveInput(sidA, { type: 'key', key: 'Control+a' });
+
+    const copiedOverWs = await new Promise<{ text: string; cut: boolean }>((resolveClip, rejectClip) => {
+      const t = setTimeout(() => rejectClip(new Error('WS clipboard reply timeout')), 2500);
+      const handler = (ev: MessageEvent) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; text?: string; cut?: boolean; requestId?: string };
+          if (msg.type === 'clipboard' && msg.requestId === 'clip-1') {
+            clearTimeout(t);
+            ws?.removeEventListener('message', handler);
+            resolveClip({ text: msg.text ?? '', cut: Boolean(msg.cut) });
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws?.addEventListener('message', handler);
+      ws?.send(JSON.stringify({ type: 'clipboard_copy', cut: false, requestId: 'clip-1' }));
+    });
+    assert.equal(copiedOverWs.text, 'Привет Clipboard!');
+    assert.equal(copiedOverWs.cut, false);
+
+    // Cut via HTTP proxy must return text AND clear the input value
+    const cutResp = await fetch(`${studioUrl}/api/agent-desk/sessions/${sidA}/clipboard/copy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cut: true }),
+    });
+    assert.equal(cutResp.status, 200);
+    const cutJson = (await cutResp.json()) as { ok: boolean; text: string };
+    assert.equal(cutJson.text, 'Привет Clipboard!');
+    const afterCut = await clientA.act({
+      sessionId: sidA,
+      action: 'eval',
+      expression: 'document.getElementById("txt").value',
+    });
+    assert.equal(String(afterCut.evalResult), '');
+
+    // Password fields must NEVER leak text on clipboard copy
+    await clientA.act({
+      sessionId: sidA,
+      action: 'eval',
+      expression: '(() => { const p = document.getElementById("pw"); p.focus(); p.select(); return true; })()',
+    });
+    const pwCopy = await clientA.clipboardCopy(sidA, false);
+    assert.equal(pwCopy.text, '');
+
     ws.close();
 
     // Cross-namespace WS access denied
@@ -254,4 +321,39 @@ test('SDK viewport subpath bundles cleanly for browsers with zero Node.js builti
   assert.ok(inputs.length > 0);
   const bad = inputs.filter((p) => p.startsWith('node:') || p.includes('/daemon/') || p.includes('/mcp/'));
   assert.deepEqual(bad, []);
+});
+
+test('classifyKeyboardShortcut handles Russian/English layouts and editing modifiers', () => {
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'с', code: 'KeyC', metaKey: true }),
+    { kind: 'copy', cut: false },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'ч', code: 'KeyX', ctrlKey: true }),
+    { kind: 'copy', cut: true },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'м', code: 'KeyV', metaKey: true }),
+    { kind: 'paste' },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'ф', code: 'KeyA', ctrlKey: true }),
+    { kind: 'key', key: 'Control+a' },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'я', code: 'KeyZ', metaKey: true, shiftKey: true }),
+    { kind: 'key', key: 'Meta+Shift+z' },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'ArrowRight', code: 'ArrowRight', shiftKey: true }),
+    { kind: 'key', key: 'Shift+ArrowRight' },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'Backspace', code: 'Backspace', metaKey: true }),
+    { kind: 'key', key: 'Meta+Backspace' },
+  );
+  assert.deepEqual(
+    classifyKeyboardShortcut({ key: 'ж', code: 'Semicolon' }),
+    { kind: 'text', text: 'ж' },
+  );
 });

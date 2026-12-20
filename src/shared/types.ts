@@ -248,7 +248,7 @@ export type InteractiveInputEvent =
   | { type: 'insertText'; text: string }
   | { type: 'type'; text: string }
   | { type: 'key'; key: string }
-  | { type: 'wheel'; deltaX: number; deltaY: number };
+  | { type: 'wheel'; deltaX: number; deltaY: number; x?: number; y?: number };
 
 export interface BrowserSnapshotResult {
   sessionId: string;
