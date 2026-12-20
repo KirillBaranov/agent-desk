@@ -253,14 +253,12 @@ info "Running doctor..."
 "$NODE_BIN" "$AGENT_DESK_HOME/dist/cli/index.js" doctor || true
 
 # 9. Next steps & help
+printf "\n${C_GREEN}${C_BOLD}Agent Desk is installed!${C_RESET}\n\n"
+printf "Next steps:\n"
+printf "  1. Open the live Retina 2× Observer:   ${C_BOLD}agent-desk ui --open${C_RESET}\n"
+printf "  2. Check health & permissions anytime:  ${C_BOLD}agent-desk doctor${C_RESET}\n"
+printf "  3. Wire or update harnesses later:      ${C_BOLD}agent-desk setup --apply${C_RESET}\n"
 cat <<EOF
-
-${C_GREEN}${C_BOLD}Agent Desk is installed!${C_RESET}
-
-Next steps:
-  1. Open the live Retina 2× Observer:   ${C_BOLD}agent-desk ui --open${C_RESET}
-  2. Check health & permissions anytime:  ${C_BOLD}agent-desk doctor${C_RESET}
-  3. Wire or update harnesses later:      ${C_BOLD}agent-desk setup --apply${C_RESET}
   4. Reload MCP / restart your harness:
      - Antigravity: refresh MCP servers in Plugins / Settings
      - Claude Code / Cursor / Codex / Gemini CLI / Windsurf / Claude Desktop: restart app
@@ -273,10 +271,7 @@ Help & docs:
 EOF
 
 if [[ "$PATH_HINT" -eq 1 ]]; then
-  cat <<EOF
-
-${C_YELLOW}${C_BOLD}PATH reminder:${C_RESET} add this line to ~/.zshrc (or ~/.bashrc) and restart your shell:
-  export PATH="$AGENT_DESK_BIN_DIR:\$PATH"
-EOF
+  printf "\n${C_YELLOW}${C_BOLD}PATH reminder:${C_RESET} add this line to ~/.zshrc (or ~/.bashrc) and restart your shell:\n"
+  printf '  export PATH="%s:$PATH"\n' "$AGENT_DESK_BIN_DIR"
 fi
 echo
