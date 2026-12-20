@@ -17,6 +17,8 @@ One shared local daemon for Antigravity, Claude Code, Cursor, Codex, Gemini CLI,
 
 <img src="docs/assets/hero-custom-harness.png" alt="Agent Desk inline session card and interactive Retina 2× side drawer embedded in a custom chat harness" width="960" />
 
+<sub>*Dogfooding: every Retina 2× screenshot in this README was captured live using Agent Desk itself.*</sub>
+
 </div>
 
 ---
