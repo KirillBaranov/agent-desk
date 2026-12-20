@@ -336,7 +336,61 @@ async function runSetup(args: string[]): Promise<void> {
   for (const t of targets) {
     console.log(`- ${t.name}: ${t.mcpPath}`);
     if (t.format === 'antigravity') {
-      console.log('  Managed via Antigravity plugin (~/.gemini/config/plugins/agent-desk).');
+      const pluginDir = dirname(t.mcpPath);
+      const pluginJsonPath = join(pluginDir, 'plugin.json');
+      const shimPath = join(pluginDir, 'bin', 'agent-desk-mcp');
+      if (apply) {
+        await mkdir(dirname(shimPath), { recursive: true });
+        if (existsSync(pluginJsonPath)) await backupFile(pluginJsonPath);
+        await writeFile(
+          pluginJsonPath,
+          JSON.stringify(
+            {
+              name: 'agent-desk',
+              description:
+                'Unified Computer Use + Browser MCP Hub with live Observer preview (MCP App + HTTP/SSE), Focus Arbiter, and macOS Keychain dev login vault.',
+            },
+            null,
+            2,
+          ) + '\n',
+          'utf8',
+        );
+        if (existsSync(t.mcpPath)) {
+          const backup = await backupFile(t.mcpPath);
+          if (backup) console.log(`  Backup: ${backup}`);
+        }
+        await writeFile(
+          t.mcpPath,
+          JSON.stringify(
+            {
+              mcpServers: {
+                hub: {
+                  command: 'bash',
+                  args: ['${PLUGIN_ROOT}/bin/agent-desk-mcp'],
+                },
+              },
+            },
+            null,
+            2,
+          ) + '\n',
+          'utf8',
+        );
+        if (existsSync(shimPath)) await backupFile(shimPath);
+        const shim = `#!/usr/bin/env bash\nexec ${JSON.stringify(entry.command)} ${JSON.stringify(entry.args[0])} "$@"\n`;
+        await writeFile(shimPath, shim, { encoding: 'utf8', mode: 0o755 });
+        await chmod(shimPath, 0o755).catch(() => {});
+        if (t.skillDir && existsSync(skillSrc)) {
+          await mkdir(dirname(t.skillDir), { recursive: true });
+          if (!existsSync(t.skillDir)) {
+            await symlink(skillSrc, t.skillDir).catch(() => {});
+          }
+        }
+        console.log(`  Scaffolded Antigravity plugin: ${pluginDir}`);
+        console.log('  Reload plugins/MCP in Antigravity to activate.');
+      } else {
+        console.log(`  Dry-run plugin dir: ${pluginDir}`);
+        console.log('  Files: plugin.json, mcp_config.json, bin/agent-desk-mcp, skills/agent-desk');
+      }
       continue;
     }
 
@@ -426,6 +480,13 @@ Commands:
   status                                  Show daemon health and build stamp
   stop                                    Gracefully stop running daemon
   restart                                 Restart daemon with current build
+
+Quick Help & Troubleshooting:
+  - First time? Run \`agent-desk doctor\`, then \`agent-desk setup --apply\`.
+  - After connecting a harness, reload MCP servers (Antigravity) or restart your IDE/CLI.
+  - HTTP 401 on Observer URLs? Open via \`agent-desk ui --open\` (uses ~/.agent-desk/auth-token).
+  - macOS desktop control missing? Install cua-driver and run \`cua-driver permissions grant\`.
+  - Docs & custom harness guide: https://github.com/KirillBaranov/agent-desk/blob/main/docs/HARNESS_INTEGRATION.md
 `);
 }
 

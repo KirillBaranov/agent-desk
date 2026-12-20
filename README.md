@@ -63,24 +63,48 @@ Most agent harnesses either lack built-in Computer Use or hijack your mouse, key
 
 ## Quickstart
 
+### One-line installer (recommended)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash
+```
+
+The installer checks Node.js `>=20`, installs Agent Desk into `~/.local/share/agent-desk`, adds `agent-desk` / `agent-desk-mcp` / `agent-desk-daemon` to `~/.local/bin`, installs Playwright Chromium, optionally installs `cua-driver` on macOS, shows detected harnesses, and **interactively offers to connect them** (with automatic `.bak.<timestamp>` backups, including full Antigravity plugin scaffolding).
+
+Useful flags:
+
+```bash
+# Auto-connect all detected harnesses (with backups)
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --apply
+
+# Connect only specific harnesses
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --apply --harnesses=claude-code,cursor
+
+# Browser-only (skip macOS cua-driver prompt)
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --no-desktop
+
+# Full flag list & uninstall instructions
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --help
+```
+
+Re-running the same `curl | bash` command updates an existing installation in place.
+
+<details>
+<summary><strong>Manual install from source</strong></summary>
+
 ```bash
 git clone https://github.com/KirillBaranov/agent-desk.git
 cd agent-desk
 npm install
 npm run build
 
-# 1. Inspect runtime, Chromium, cua-driver, permissions & detected harnesses
 node dist/cli/index.js doctor
-
-# 2. Create private dirs (0700), install Chromium, preview harness MCP wiring
 node dist/cli/index.js setup --install-browser
-
-# 3. Write harness configs (automatically creates .bak.<timestamp> backups)
 node dist/cli/index.js setup --apply
-
-# 4. Open the authenticated live Observer UI in your browser
 node dist/cli/index.js ui --open
 ```
+
+</details>
 
 > **macOS desktop control (optional):** install [`cua-driver`](https://github.com/trycua/cua) and grant Accessibility & Screen Recording permissions (`cua-driver permissions grant`). On Linux and Windows, Agent Desk runs cleanly in browser-only mode.
 

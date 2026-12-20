@@ -27,6 +27,21 @@ Agent Desk построен по принципу **один локальный 
 >   2. **Dev Keychain Vault** — пароли локальных стендов хранятся в macOS Keychain, агент может логиниться без утечки секрета в промпт и без бесконечного «войди, пожалуйста».
 >   3. **Полный контроль кода и UI** — Retina `2×`, Auto-Fit, layout audit (`overflow`, `overlaps`, `clippedTexts`, `brokenImages`), Shadow DOM / same-origin `iframe`, захват скачиваний и `postMessage`-протокол для своего продукта.
 
+### Быстрая установка одной командой (с автоподключением харнесов)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash
+```
+
+Скрипт поставит Agent Desk, Chromium, проверит `cua-driver` (на macOS), покажет найденные харнесы и **предложит выбрать и подключить их** (с `.bak.<timestamp>` бэкапами, включая автоматическое создание плагина для Antigravity).
+
+Для неинтерактивного запуска:
+```bash
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --apply --harnesses=all
+# или выборочно:
+curl -fsSL https://raw.githubusercontent.com/KirillBaranov/agent-desk/main/install.sh | bash -s -- --apply --harnesses=antigravity,claude-code,cursor
+```
+
 ### Готовые конфиги (копируй или запусти `agent-desk setup --apply`)
 
 > **Совет:** сначала посмотрите dry-run через `node dist/cli/index.js setup`. При `--apply` CLI автоматически создаёт `.bak.<timestamp>` копию каждого файла перед записью.

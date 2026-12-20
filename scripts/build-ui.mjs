@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
@@ -47,3 +47,7 @@ await buildBundle({
   jsToken: '/*__AGENT_DESK_CARD_JS__*/',
   outFile: 'card.html',
 });
+
+for (const bin of ['cli/index.js', 'mcp/index.js', 'daemon/index.js']) {
+  await chmod(resolve(outDir, bin), 0o755).catch(() => {});
+}
