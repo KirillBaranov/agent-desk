@@ -217,6 +217,35 @@ Hidden from LLM context (`ui.visibility: ["app"]`) and used exclusively by `ui:/
 
 ---
 
+## SDK for Custom Harnesses (No MCP or `iframe` Required)
+
+Embed Agent Desk directly into internal platforms (such as **KB Labs Agents + Studio**, Electron apps, or custom web chats) while sharing the exact same daemon, `FocusArbiter`, profiles, and Keychain vault with every other harness:
+
+| Subpath | Environment | Purpose |
+| --- | --- | --- |
+| `agent-desk/client` | Node / Backend | Typed `AgentDeskClient` over HTTP RPC, binary `/frame.jpg`, and `metaOnly` SSE (zero MCP) |
+| `agent-desk/viewport` | Browser (pure, 0 Node deps) | `createAgentDeskWebClient` + headless `attachViewportController` for native **`<canvas>` Retina `2×`** rendering (`createImageBitmap`), exact pointer mapping, Cyrillic/`Cmd+V` input, scroll, Auto-Fit & pin mode |
+| `agent-desk/proxy` | Node Backend | Zero-dep `createAgentDeskProxy` mounting `/api/agent-desk/*` with server-side Bearer injection & zero-buffering SSE/JPEG streaming |
+| `agent-desk/core` | Node (in-process) | `AgentDeskHub`, `BrowserPool`, `DesktopBackend`, `FocusArbiter`, `PolicyStore`, `KeychainVault` |
+| `agent-desk/types` | Any | Shared TypeScript contracts |
+
+```ts
+// Backend agent tool loop (no MCP)
+import { AgentDeskClient } from 'agent-desk/client';
+const desk = new AgentDeskClient();
+const { session } = await desk.startBrowser({ url: 'http://localhost:3000', label: 'Studio Check' });
+const frame = await desk.fetchFrameBytes(session.id); // raw JPEG bytes + ETag/304
+
+// Studio server proxy (keeps auth-token off the browser)
+import { createAgentDeskProxy } from 'agent-desk/proxy';
+const proxy = createAgentDeskProxy({ prefix: '/api/agent-desk', ensureRunning: true });
+
+// Custom React / UI Kit frontend (<canvas> instead of iframe)
+import { createAgentDeskWebClient, attachViewportController } from 'agent-desk/viewport';
+const web = createAgentDeskWebClient({ apiPrefix: '/api/agent-desk' });
+const ctrl = attachViewportController({ client: web, sessionId: session.id, container, canvas });
+```
+
 ## Harness Compatibility & Custom Embedding
 
 | Harness | Config | Inline Card & Side Pane | Handoff Resume |

@@ -10,9 +10,16 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "declaration": false,
+    "declaration": true,
+    "declarationMap": true,
     "sourceMap": true
   },
-  "include": ["src/shared/**/*.ts", "src/daemon/**/*.ts", "src/mcp/**/*.ts", "src/cli/**/*.ts"],
+  "include": [
+    "src/shared/**/*.ts",
+    "src/daemon/**/*.ts",
+    "src/mcp/**/*.ts",
+    "src/cli/**/*.ts",
+    "src/sdk/**/*.ts"
+  ],
   "exclude": ["node_modules", "dist", "src/ui"]
 }

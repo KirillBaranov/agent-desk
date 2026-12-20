@@ -4,6 +4,15 @@ All notable changes to **Agent Desk** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- TypeScript SDK subpath exports (`agent-desk`, `agent-desk/client`, `agent-desk/viewport`, `agent-desk/proxy`, `agent-desk/core`, `agent-desk/types`) with emitted `.d.ts` declarations (`declaration: true`).
+- Pure-browser `attachViewportController` supporting direct Retina `2×` `<canvas>` rendering (`createImageBitmap`), exact pointer mapping, Cyrillic/`Cmd+V` buffering, Auto-Fit `ResizeObserver`, and pin mode.
+- Zero-dependency `createAgentDeskProxy` Node HTTP/SSE reverse proxy helper keeping `auth-token` strictly server-side.
+- Binary JPEG endpoint `GET /api/sessions/:id/frame.jpg` with `ETag` (`304 Not Modified`) and `?metaOnly=1` SSE frame-notification mode for lower latency and ~33% less bandwidth.
+- End-to-end SDK + proxy + browser-bundle purity tests (`tests/sdk.test.ts`).
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

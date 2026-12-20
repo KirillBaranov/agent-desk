@@ -208,12 +208,51 @@ args = ["/ABSOLUTE/PATH/TO/agent-desk/dist/mcp/index.js"]
    });
    ```
 
-#### Уровень 3 — Полностью нативный UI поверх HTTP/SSE API
-Если вам не нужен `iframe`, ходите напрямую (желательно через backend-прокси вашего харнеса, чтобы не светить токен в сторонних скриптах):
+#### Уровень 3 — Полностью нативный `<canvas>` UI через встроенный TypeScript SDK (рекомендуется для KB Labs Agents + Studio)
+Если хочется отказаться и от MCP, и от `iframe` и рисовать всё на своём UI Kit с минимальной задержкой (бинарные JPEG-кадры + `ETag`/`304` + `createImageBitmap`, на **~33% меньше трафика** без base64 JSON):
+
+1. **В backend-агентах (`agent-desk/client`):**
+   ```ts
+   import { AgentDeskClient } from 'agent-desk/client';
+
+   const desk = new AgentDeskClient(); // автозапуск и авто-апгрейд общего демона
+   const { session } = await desk.startBrowser({ url: 'http://localhost:3000', label: 'KB Stand' });
+   const snap = await desk.snapshot(session.id, { includeImage: false });
+   const frame = await desk.fetchFrameBytes(session.id); // raw Uint8Array JPEG + ETag
+   ```
+2. **В backend-плагине Studio (`agent-desk/proxy`):**
+   ```ts
+   import { createAgentDeskProxy } from 'agent-desk/proxy';
+
+   const proxy = createAgentDeskProxy({ prefix: '/api/agent-desk', ensureRunning: true });
+   // В HTTP-роутере: if (await proxy(req, res)) return;
+   // auth-token подставляется только на сервере и никогда не попадает в браузер!
+   ```
+3. **Во фронтенде Studio (`agent-desk/viewport` — 0 зависимостей от Node.js):**
+   ```ts
+   import { createAgentDeskWebClient, attachViewportController } from 'agent-desk/viewport';
+
+   const web = createAgentDeskWebClient({ apiPrefix: '/api/agent-desk' });
+   const ctrl = attachViewportController({
+     client: web,
+     sessionId,
+     container: containerRef.current,
+     canvas: canvasRef.current, // Retina 2× <canvas> с binary /frame.jpg + metaOnly SSE
+     autoFit: true,
+     onState: (st) => setAgentState(st),
+     onPinned: (audit) => attachElementChip(audit),
+   });
+   // ctrl.setPreset('mobile'), ctrl.setPinMode(true), ctrl.resolveHandoff(...), ctrl.destroy()
+   ```
+4. **In-process / Docker режим без HTTP (`agent-desk/core`):**
+   Импортируйте `AgentDeskHub` / `BrowserPool` прямо в Node-воркер и подписывайтесь на `hub.sessions.subscribe(...)`.
+
+Низкоуровневые HTTP/SSE эндпоинты (если нужен клиент на другом языке — Python/Go/Rust):
 
 - `GET /health` — проверка состояния, `version`, `buildStamp`, `sessionsCount` (без токена, только loopback).
 - `GET /api/state?sessionId=...&thumbs=1` — состояние сессий, approvals, handoffs, политик, профилей и снапшотов.
-- `GET /api/sessions/:id/stream?token=...` — SSE-поток событий: `state`, `snapshot` (Retina `2×`), `action`, `session_update`, `approval`, `handoff`, `focus`.
+- `GET /api/sessions/:id/frame.jpg` — бинарный JPEG-кадр с `ETag` (`304 Not Modified`) и заголовками `X-Agent-Desk-Frame-{Width,Height,Ts}`.
+- `GET /api/sessions/:id/stream?metaOnly=1` — лёгкий SSE-поток событий (`state`, `snapshot` без base64, `action`, `session_update`, `approval`, `handoff`, `focus`).
 - `POST /api/sessions/:id/input` — прямой ввод (`click`, `insertText` с кириллицей, `key`, `wheel`).
 - `POST /api/sessions/:id/configure` — смена `preset` (`mobile`/`tablet`/`desktop`), `viewport`, `lock`, `colorScheme`.
 - `POST /api/sessions/:id/control` — `pause`, `resume`, `kill`, `save_profile`, `take_over`, `finish_live_window`.

@@ -13,6 +13,34 @@
   },
   "license": "MIT",
   "type": "module",
+  "main": "./dist/sdk/index.js",
+  "types": "./dist/sdk/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/sdk/index.d.ts",
+      "import": "./dist/sdk/index.js"
+    },
+    "./client": {
+      "types": "./dist/sdk/client.d.ts",
+      "import": "./dist/sdk/client.js"
+    },
+    "./viewport": {
+      "types": "./dist/sdk/viewport.d.ts",
+      "import": "./dist/sdk/viewport.js"
+    },
+    "./proxy": {
+      "types": "./dist/sdk/proxy.d.ts",
+      "import": "./dist/sdk/proxy.js"
+    },
+    "./core": {
+      "types": "./dist/sdk/core.d.ts",
+      "import": "./dist/sdk/core.js"
+    },
+    "./types": {
+      "types": "./dist/shared/types.d.ts",
+      "import": "./dist/shared/types.js"
+    }
+  },
   "engines": {
     "node": ">=20"
   },

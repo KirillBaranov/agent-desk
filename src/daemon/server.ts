@@ -309,9 +309,58 @@ export function createHubHttpServer(
         return;
       }
 
+      const frameMatch = path.match(/^\/api\/sessions\/([^/]+)\/frame\.jpg$/);
+      if (method === 'GET' && frameMatch) {
+        const sessionId = decodeURIComponent(frameMatch[1]);
+        const frame = hub.sessions.getSnapshot(sessionId);
+        if (!frame) {
+          sendJson(res, 404, { ok: false, error: `No snapshot for session: ${sessionId}` }, originHeader);
+          return;
+        }
+        const etag = `"${frame.ts}"`;
+        const exposeHeaders =
+          'ETag, X-Agent-Desk-Frame-Width, X-Agent-Desk-Frame-Height, X-Agent-Desk-Frame-Ts';
+        if (req.headers['if-none-match'] === etag) {
+          res.writeHead(
+            304,
+            applyCorsHeaders(
+              {
+                ETag: etag,
+                'Cache-Control': 'no-store',
+                'Access-Control-Expose-Headers': exposeHeaders,
+              },
+              originHeader,
+            ),
+          );
+          res.end();
+          return;
+        }
+        const buf = Buffer.from(frame.dataBase64, 'base64');
+        res.writeHead(
+          200,
+          applyCorsHeaders(
+            {
+              'Content-Type': frame.mimeType,
+              'Content-Length': String(buf.byteLength),
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+              ETag: etag,
+              'X-Agent-Desk-Frame-Width': String(frame.width),
+              'X-Agent-Desk-Frame-Height': String(frame.height),
+              'X-Agent-Desk-Frame-Ts': String(frame.ts),
+              'Access-Control-Expose-Headers': exposeHeaders,
+            },
+            originHeader,
+          ),
+        );
+        res.end(buf);
+        return;
+      }
+
       const streamMatch = path.match(/^\/api\/sessions\/([^/]+)\/stream$/);
       if (method === 'GET' && streamMatch) {
         const targetId = decodeURIComponent(streamMatch[1]);
+        const metaOnly = url.searchParams.get('metaOnly') === '1';
         res.writeHead(
           200,
           applyCorsHeaders(
@@ -336,7 +385,11 @@ export function createHubHttpServer(
           false,
           false,
         );
-        sendEvent('state', initial);
+        const initialPayload =
+          metaOnly && initial.snapshot
+            ? { ...initial, snapshot: { ...initial.snapshot, dataBase64: '' } }
+            : initial;
+        sendEvent('state', initialPayload);
 
         const screencastIds: string[] = [];
         if (targetId !== 'all') {
@@ -359,6 +412,14 @@ export function createHubHttpServer(
             'sessionId' in event &&
             event.sessionId !== targetId
           ) {
+            return;
+          }
+          if (metaOnly && event.type === 'snapshot') {
+            sendEvent('snapshot', {
+              type: 'snapshot',
+              sessionId: event.sessionId,
+              frame: { ...event.frame, dataBase64: '' },
+            });
             return;
           }
           sendEvent(event.type, event);
