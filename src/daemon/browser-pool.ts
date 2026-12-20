@@ -425,15 +425,26 @@ export class BrowserPool {
     if (this.launching) {
       return this.launching;
     }
-    this.launching = chromium
-      .launch({
-        headless: true,
-        args: [
-          '--no-sandbox',
-          '--disable-dev-shm-usage',
-          '--force-device-scale-factor=2',
-        ],
-      })
+    const baseArgs = [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--force-device-scale-factor=2',
+    ];
+    const useMetal = process.platform === 'darwin' && process.env.CI !== 'true';
+    const launchWith = (args: string[]) =>
+      chromium.launch({ headless: true, args });
+
+    this.launching = (
+      useMetal
+        ? launchWith([
+            ...baseArgs,
+            '--use-gl=angle',
+            '--use-angle=metal',
+            '--enable-gpu-rasterization',
+            '--ignore-gpu-blocklist',
+          ]).catch(() => launchWith(baseArgs))
+        : launchWith(baseArgs)
+    )
       .then((b) => {
         this.browser = b;
         b.on('disconnected', () => {
@@ -1585,9 +1596,14 @@ export class BrowserPool {
     }
     if (state.cdpSession && state.streamMode === desired) return;
 
+    const prevMode = state.streamMode;
     await this.stopCdpSession(state);
     state.streamMode = desired;
-    const quality = desired === 'interactive' ? 82 : 88;
+    if (prevMode === 'interactive' && desired === 'preview') {
+      state.lastPreviewSnapshotTs = 0;
+    }
+    const quality = desired === 'interactive' ? 78 : 88;
+    const maxDim = desired === 'interactive' ? 1440 : 2048;
 
     try {
       this.syncActivePage(state);
@@ -1641,8 +1657,8 @@ export class BrowserPool {
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
         quality,
-        maxWidth: 2048,
-        maxHeight: 2048,
+        maxWidth: maxDim,
+        maxHeight: maxDim,
         everyNthFrame: 1,
       });
     } catch {

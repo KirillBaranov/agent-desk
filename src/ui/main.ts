@@ -67,7 +67,39 @@ let liveWsSessionId: string | null = null;
 let liveWsMode: 'preview' | 'interactive' = 'preview';
 let liveWsIdleTimer: number | null = null;
 let liveBlobUrl: string | null = null;
+let liveImgDecoding = false;
+let livePendingBlob: Blob | null = null;
 let lastMoveTs = 0;
+
+function flushLiveBlob(blob: Blob): void {
+  if (liveImgDecoding) {
+    livePendingBlob = blob;
+    return;
+  }
+  liveImgDecoding = true;
+  const nextUrl = URL.createObjectURL(blob);
+  const img = el<HTMLImageElement>('snapshot-img');
+  img.src = nextUrl;
+  img.classList.remove('hidden');
+  el<HTMLElement>('no-snapshot').classList.add('hidden');
+  const finish = () => {
+    if (liveBlobUrl && liveBlobUrl !== nextUrl) {
+      URL.revokeObjectURL(liveBlobUrl);
+    }
+    liveBlobUrl = nextUrl;
+    liveImgDecoding = false;
+    if (livePendingBlob) {
+      const latest = livePendingBlob;
+      livePendingBlob = null;
+      flushLiveBlob(latest);
+    }
+  };
+  if (typeof img.decode === 'function') {
+    img.decode().then(finish, finish);
+  } else {
+    finish();
+  }
+}
 
 function setLiveWsMode(next: 'preview' | 'interactive'): void {
   if (next === 'interactive') {
@@ -108,13 +140,7 @@ function connectLiveWs(sessionId: string | null): void {
   sock.onmessage = (ev) => {
     if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 8) {
       const blob = new Blob([ev.data.slice(8)], { type: 'image/jpeg' });
-      const nextUrl = URL.createObjectURL(blob);
-      const img = el<HTMLImageElement>('snapshot-img');
-      img.src = nextUrl;
-      img.classList.remove('hidden');
-      el<HTMLElement>('no-snapshot').classList.add('hidden');
-      if (liveBlobUrl) URL.revokeObjectURL(liveBlobUrl);
-      liveBlobUrl = nextUrl;
+      flushLiveBlob(blob);
     }
   };
   sock.onclose = () => {
